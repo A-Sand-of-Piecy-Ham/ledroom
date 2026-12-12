@@ -74,7 +74,10 @@ def rainbow(count: int, t: float, speed_hz: float = 0.1, cycles: float = 1.0) ->
     value 1 (hsv_to_rgb). As t grows the pattern moves toward higher indices:
     shifting t by dt moves it count * speed_hz * dt / cycles LEDs.
     """
-    raise NotImplementedError("M10: rainbow")
+    # Rounded to 1e-9 turn: equal hues reached by different shifts must give equal bytes,
+    # and float jitter at a .5 LED value would otherwise flip the rounding.
+    hue = np.round((np.arange(count) / count * cycles - t * speed_hz) % 1.0, 9)
+    return hsv_to_rgb(hue, 1.0, 1.0)
 
 
 def chase(
@@ -87,7 +90,13 @@ def chase(
     rounded; every other LED is 0. Shows the strip's direction (the head moves
     toward higher indices) and any dead LED.
     """
-    raise NotImplementedError("M10: chase")
+    out = np.zeros((count, 3), np.uint8)
+    head = int(np.floor(t * speed_leds_s)) % count
+    c = np.asarray(color, dtype=float)
+    # Far end first, so when length > count the head's own write comes last and stays full.
+    for k in range(length - 1, -1, -1):
+        out[(head - k) % count] = np.round(c * (1.0 - k / length)).astype(np.uint8)
+    return out
 
 
 def vu(count: int, level: float, color_lo=(0, 255, 0), color_hi=(255, 0, 0)) -> np.ndarray:
@@ -97,7 +106,17 @@ def vu(count: int, level: float, color_lo=(0, 255, 0), color_hi=(255, 0, 0)) -> 
     is color_lo + (color_hi - color_lo) * i / (count - 1), rounded (count 1:
     color_lo). The rest are 0.
     """
-    raise NotImplementedError("M10: vu")
+    out = np.zeros((count, 3), np.uint8)
+    if count == 0:
+        return out
+    lv = min(max(float(level), 0.0), 1.0)
+    lit = int(round(lv * count))
+    frac = np.arange(count) / (count - 1) if count > 1 else np.zeros(count)
+    lo = np.asarray(color_lo, dtype=float)
+    hi = np.asarray(color_hi, dtype=float)
+    grad = np.round(lo + (hi - lo) * frac[:, None]).astype(np.uint8)
+    out[:lit] = grad[:lit]
+    return out
 
 
 def flash(rgb: np.ndarray, strength: float) -> np.ndarray:
