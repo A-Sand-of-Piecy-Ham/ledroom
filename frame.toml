@@ -64,7 +64,7 @@ effort = "medium"
 value = 3
 estimate = "60k, 30 calls"
 test = ["uv run pytest -q --tb=short tests/test_m1_strip.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "M2"
