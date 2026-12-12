@@ -6,6 +6,8 @@ dBFS: 20 log10(rms), floored at FLOOR_DB.
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 
 FLOOR_DB = -120.0
@@ -13,7 +15,11 @@ FLOOR_DB = -120.0
 
 def rms_dbfs(x: np.ndarray) -> float:
     """RMS level of all samples in dBFS, floored at FLOOR_DB. A full-scale sine is about -3.01."""
-    raise NotImplementedError("M3: rms_dbfs")
+    x = np.asarray(x, dtype=np.float64)
+    rms = float(np.sqrt(np.mean(x * x)))
+    if rms < 10 ** (FLOOR_DB / 20):
+        return FLOOR_DB
+    return 20.0 * float(np.log10(rms))
 
 
 def band_levels(x: np.ndarray, rate: int, edges_hz) -> np.ndarray:
@@ -24,7 +30,18 @@ def band_levels(x: np.ndarray, rate: int, edges_hz) -> np.ndarray:
     over time matter downstream, so any fixed scale is fine, but it must be the
     same for every call with the same n.
     """
-    raise NotImplementedError("M3: band_levels")
+    x = np.asarray(x, dtype=np.float64)
+    n = x.shape[0]
+    power = np.abs(np.fft.rfft(x * np.hanning(n))) ** 2
+    freqs = np.fft.rfftfreq(n, d=1.0 / rate)
+    edges = np.asarray(edges_hz, dtype=float)
+    floor_power = 10 ** (FLOOR_DB / 10)
+    out = np.full(edges.shape[0] - 1, FLOOR_DB)
+    for b in range(edges.shape[0] - 1):
+        e = float(power[(freqs >= edges[b]) & (freqs < edges[b + 1])].sum())
+        if e > floor_power:
+            out[b] = 10.0 * np.log10(e)
+    return out
 
 
 class Agc:
@@ -37,10 +54,14 @@ class Agc:
     """
 
     def __init__(self, bands: int, decay_db_per_s: float = 6.0, range_db: float = 30.0):
-        raise NotImplementedError("M3: Agc.__init__")
+        self._decay = decay_db_per_s
+        self._range = range_db
+        self._peak = np.full(bands, -np.inf)
 
     def update(self, levels_db: np.ndarray, dt: float) -> np.ndarray:
-        raise NotImplementedError("M3: Agc.update")
+        level = np.asarray(levels_db, dtype=float)
+        self._peak = np.maximum(level, self._peak - self._decay * dt)
+        return np.clip((level - (self._peak - self._range)) / self._range, 0.0, 1.0)
 
 
 class OnsetDetector:
@@ -61,11 +82,32 @@ class OnsetDetector:
         min_flux: float = 1e-3,
         refractory_s: float = 0.1,
     ):
-        raise NotImplementedError("M3: OnsetDetector.__init__")
+        self._rate = rate
+        self._threshold = threshold
+        self._min_flux = min_flux
+        self._refractory_s = refractory_s
+        self._prev: np.ndarray | None = None
+        self._fluxes: deque[float] = deque(maxlen=history)
+        self._last_onset = -np.inf
 
     def update(self, x: np.ndarray, t: float) -> tuple[float, bool]:
         """Feed one frame (n,) taken at time t (seconds). Returns (strength, fired)."""
-        raise NotImplementedError("M3: OnsetDetector.update")
+        x = np.asarray(x, dtype=np.float64)
+        mag = np.abs(np.fft.rfft(x * np.hanning(x.shape[0])))
+        if self._prev is None:
+            self._prev = mag
+            return 0.0, False
+        flux = float(np.maximum(mag - self._prev, 0.0).sum())
+        self._prev = mag
+        strength, fired = 0.0, False
+        if self._fluxes:
+            base = self._threshold * float(np.median(self._fluxes))
+            if flux > base and flux > self._min_flux and t - self._last_onset >= self._refractory_s:
+                fired = True
+                self._last_onset = t
+                strength = min(1.0, flux / base - 1.0) if base > 0.0 else 1.0
+        self._fluxes.append(flux)
+        return strength, fired
 
 
 class NoiseFloor:
@@ -73,13 +115,28 @@ class NoiseFloor:
     rises at most rise_db_per_s. Starts at the first value given."""
 
     def __init__(self, rise_db_per_s: float = 1.0):
-        raise NotImplementedError("M3: NoiseFloor.__init__")
+        self._rise = rise_db_per_s
+        self._value: float | None = None
 
     def update(self, level_db: float, dt: float) -> float:
-        raise NotImplementedError("M3: NoiseFloor.update")
+        if self._value is None or level_db < self._value:
+            self._value = float(level_db)
+        else:
+            self._value = min(float(level_db), self._value + self._rise * dt)
+        return self._value
 
 
 def is_voice(x: np.ndarray, rate: int, floor_db: float, margin_db: float = 10.0) -> bool:
     """Crude voice activity: level at least margin_db above floor_db AND at least
     60% of the frame's power between 300 and 3400 Hz."""
-    raise NotImplementedError("M3: is_voice")
+    x = np.asarray(x, dtype=np.float64)
+    if rms_dbfs(x) < floor_db + margin_db:
+        return False
+    n = x.shape[0]
+    power = np.abs(np.fft.rfft(x * np.hanning(n))) ** 2
+    freqs = np.fft.rfftfreq(n, d=1.0 / rate)
+    total = float(power.sum())
+    if total <= 0.0:
+        return False
+    in_band = float(power[(freqs >= 300.0) & (freqs <= 3400.0)].sum())
+    return in_band / total >= 0.6
