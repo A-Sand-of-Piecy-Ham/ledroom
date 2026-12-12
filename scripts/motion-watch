@@ -9,7 +9,10 @@ the running ledroom service over its HTTP API only.
   at least SCARE_AFTER_S, wait SCARE_DELAY_S first, then trigger the HAL
   sequence (POST /api/hal), which restores the previous mode itself.
 
-Run on the Pi: .venv/bin/python scripts/motion-watch [--device 8]
+Run on the Pi: python3 scripts/motion-watch [--device 8] [--threshold F]
+Range check: scripts/motion-watch --test prints the moved fraction ~5 times a
+second and does nothing else (no API calls, no audio), so you can walk away
+from the camera and read where the number drops under the threshold.
 """
 
 import argparse
@@ -27,6 +30,9 @@ SCARE_AFTER_S = 20 * 60
 SCARE_DELAY_S = 3.0
 DIFF_LEVEL = 25  # grey-level change that counts a pixel as moved
 MOVED_FRACTION = 0.01  # share of moved pixels that counts as motion
+BLUR = 9  # Gaussian kernel (odd); small, so a far person is not blurred away
+BG_ALPHA = 0.05  # running-average background weight per frame (~4 s at 5 Hz)
+FRAME_PERIOD_S = 0.2
 # Pi playback: the PiCar-X Robot HAT speaker is an I2S amp that appears as the
 # hifiberry-dac card once config.txt has dtoverlay=hifiberry-dac (2026-12-12);
 # plughw converts rate/channels. The amp is off until GPIO 20 is driven high
@@ -65,9 +71,11 @@ def current_mode():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", type=int, default=8, help="Kinect RGB /dev/videoN")
+    ap.add_argument("--threshold", type=float, default=MOVED_FRACTION, help="moved fraction")
+    ap.add_argument("--test", action="store_true", help="print moved fraction, change nothing")
     args = ap.parse_args()
     cap = cv2.VideoCapture(args.device, cv2.CAP_V4L2)
-    prev = None
+    bg = None  # running-average background, float32
     last_motion = time.monotonic()
     asleep_since = None
     wake_mode = "music"
@@ -76,11 +84,18 @@ def main():
         if not ok:
             time.sleep(1)
             continue
-        grey = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
+        grey = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (BLUR, BLUR), 0)
         now = time.monotonic()
-        if prev is not None:
-            moved = (cv2.absdiff(grey, prev) > DIFF_LEVEL).mean()
-            if moved > MOVED_FRACTION:
+        if bg is None:
+            bg = grey.astype("float32")
+        else:
+            moved = (cv2.absdiff(grey, cv2.convertScaleAbs(bg)) > DIFF_LEVEL).mean()
+            cv2.accumulateWeighted(grey, bg, BG_ALPHA)
+            if args.test:
+                print(f"moved {moved:.4f} {'MOTION' if moved > args.threshold else '------'}", flush=True)
+                time.sleep(FRAME_PERIOD_S)
+                continue
+            if moved > args.threshold:
                 last_motion = now
                 if asleep_since is not None:
                     slept = now - asleep_since
@@ -101,8 +116,7 @@ def main():
                 post("/api/mode", {"mode": "off"})
                 asleep_since = now
                 print("sleep", flush=True)
-        prev = grey
-        time.sleep(0.2)
+        time.sleep(FRAME_PERIOD_S)
 
 
 if __name__ == "__main__":

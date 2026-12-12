@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable HAT speaker amp (GPIO20 high) after the I2S overlay claims the pin
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/pinctrl set 20 op dh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -26,8 +26,10 @@ ssh -t "$HOST" "set -e; cd $REMOTE_DIR; \
   M=vosk-model-small-en-us-0.15; mkdir -p models; \
   [ -d models/\$M ] || { wget -q -O models/\$M.zip https://alphacephei.com/vosk/models/\$M.zip \
     && unzip -q models/\$M.zip -d models && rm models/\$M.zip; }; \
-  sudo install -m 644 deploy/ledroom.service /etc/systemd/system/ledroom.service; \
+  for u in ledroom speaker-enable motion-watch hal-voice; do \
+    sudo install -m 644 deploy/\$u.service /etc/systemd/system/\$u.service; done; \
   sudo systemctl daemon-reload; \
-  sudo systemctl enable ledroom.service; \
-  sudo systemctl restart ledroom.service; \
-  systemctl is-active ledroom.service"
+  sudo systemctl enable ledroom.service speaker-enable.service motion-watch.service hal-voice.service; \
+  sudo systemctl restart ledroom.service motion-watch.service hal-voice.service; \
+  sudo systemctl start speaker-enable.service; \
+  systemctl is-active ledroom.service motion-watch.service hal-voice.service speaker-enable.service"

@@ -1,0 +1,16 @@
+[Unit]
+Description=ledroom HAL voice: play the HAL line when the service posts a trigger event
+After=ledroom.service sound.target
+Wants=ledroom.service
+
+[Service]
+Type=simple
+User=user
+SupplementaryGroups=audio
+WorkingDirectory=/home/user/ledroom
+ExecStart=/usr/bin/python3 -u pc/hal_voice.py --url http://127.0.0.1:8437 --wav sounds/hal.wav --device plughw:CARD=sndrpihifiberry,DEV=0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
