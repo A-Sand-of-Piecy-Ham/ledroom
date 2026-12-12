@@ -59,6 +59,14 @@ def _run(args) -> int:
     return run_service(args.config, replay=args.replay)
 
 
+def _calibrate(args) -> int:
+    from .calib import run_calibration
+    from .config import load_config
+
+    cfg = load_config(args.config)
+    return run_calibration(cfg, device=args.device, out=args.out, level=args.level)
+
+
 def _classify(args) -> int:
     from .classify import cli_main
 
@@ -81,6 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("seconds", type=float)
     r.add_argument("outdir")
     r.set_defaults(fn=_audio_record)
+
+    cal = sub.add_parser("calibrate", help="find each LED with the camera; write the LED map")
+    cal.add_argument("--device", default="/dev/video9", help="V4L2 camera (PS3 Eye)")
+    cal.add_argument("--out", default="config/led_map.json")
+    cal.add_argument("--level", type=int, default=80, help="test LED brightness 0..255")
+    cal.set_defaults(fn=_calibrate)
 
     sub.add_parser("doa").set_defaults(fn=_doa)
     run = sub.add_parser("run")

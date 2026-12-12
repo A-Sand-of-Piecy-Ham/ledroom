@@ -177,3 +177,35 @@ value = 9
 estimate = "100k, 45 calls"
 test = ["uv run pytest -q --tb=short tests/test_m9_classify.py"]
 status = "done"
+
+# --- Added 2026-12-12 for the Pi bring-up (T1). ---
+
+[[milestone]]
+id = "M10"
+what = "Test effects: rainbow, chase, vu, and their modes"
+needs = ["M6"]
+tier = "T3"
+effort = "medium"
+value = 1
+estimate = "30k, 12 calls"   # M1+M3 on haiku measured 5k, 7 calls together
+test = ["uv run pytest -q --tb=short tests/test_m10_effects.py tests/test_m6_app.py tests/test_m7_api.py"]
+status = ""
+
+[[milestone]]
+id = "M11"
+what = "Camera calibration of LED positions: centroid, corners, map, ledroom calibrate"
+needs = ["M6"]
+tier = "T2"
+effort = "medium"
+value = 2
+estimate = "60k, 20 calls"   # M2 and M4 on sonnet measured about 30k, 11 calls each
+test = ["uv run pytest -q --tb=short tests/test_m11_calib.py"]
+status = ""
+
+[[milestone]]
+id = "C"
+kind = "checkpoint"
+what = "Checkpoint C: the owner runs the test modes and ledroom calibrate on the hung strip"
+needs = ["M10", "M11"]
+tier = "T1"
+status = ""

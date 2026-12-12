@@ -18,7 +18,7 @@ import numpy as np
 from . import doa, effects, features, leds, locate
 from .config import Config
 
-MODES = ("music", "locate", "both", "markers", "off")
+MODES = ("music", "locate", "both", "markers", "off", "rainbow", "chase", "vu")
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
 _SPOT_COLOR = (255, 200, 120)
@@ -108,9 +108,23 @@ class App:
         self._onsets = features.OnsetDetector(cfg.audio.rate)
         self._floor = features.NoiseFloor()
         self._tracker = locate.Tracker()
-        self._led_xy = leds.led_positions(cfg.leds.path, cfg.leds.count)
+        self._led_xy = self._load_led_xy(cfg)
         self._last_t: float | None = None
         self._state = State(mode=self._mode)
+
+    @staticmethod
+    def _load_led_xy(cfg: Config) -> np.ndarray:
+        """Room (x, y) of every LED: calib.load_map(cfg.leds.map, count) when
+        cfg.leds.map is set (a camera calibration, M11), else
+        leds.led_positions(cfg.leds.path, cfg.leds.count)."""
+        if cfg.leds.map:
+            raise NotImplementedError("M11: load_led_xy")
+        return leds.led_positions(cfg.leds.path, cfg.leds.count)
+
+    @property
+    def led_xy(self) -> np.ndarray:
+        """(count, 2) room metres of every LED, as the effects use them."""
+        return self._led_xy
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
@@ -343,6 +357,8 @@ def render(mode: str, t: float, levels, onset_strength: float, position, led_xy)
         effects.breathe when position is None.
     both: spectrum dimmed to 30%, with the spotlight added on top when located.
     markers: effects.markers. off: all zeros.
+    rainbow: effects.rainbow(n, t). chase: effects.chase(n, t).
+    vu: effects.vu(n, mean of levels), then effects.flash(onset_strength).
     """
     n = len(led_xy)
     if mode == "music":
@@ -361,4 +377,6 @@ def render(mode: str, t: float, levels, onset_strength: float, position, led_xy)
         return effects.markers(n)
     if mode == "off":
         return np.zeros((n, 3), np.uint8)
+    if mode in ("rainbow", "chase", "vu"):
+        raise NotImplementedError("M10: render test modes")
     raise ValueError(f"unknown mode {mode!r}")

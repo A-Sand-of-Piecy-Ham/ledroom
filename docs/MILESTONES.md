@@ -81,3 +81,20 @@ First tryout. The owner runs the app on the Pi with the real strip, and does the
 - **Files:** `ledroom/classify.py` (including `cli_main`).
 - **Tests:** `tests/test_m9_classify.py`.
 - **Notes:** lowest value; the owner may present another project for 441. `cli_main(argv)`: `train DATA_DIR MODEL.npz` holds out 20% per class (seeded), prints held-out per-class accuracy, then fits on all data and saves; `predict MODEL.npz FILE.wav...` prints `<file> <label> <p>`; returns 2 for bad usage.
+
+## M10: Test effects
+
+- **For:** the owner can check the hung strip (every LED lights, direction, power) and see something react to sound before the mics are placed.
+- **Files:** `ledroom/effects.py` (`rainbow`, `chase`, `vu`), `ledroom/app.py` (`render`: the three test modes).
+- **Tests:** `tests/test_m10_effects.py`; M6 and M7 suites run too, because they loop over `MODES`, which now holds the test modes.
+
+## M11: Camera calibration
+
+- **For:** the spotlight lands where the talker is, even though the strip was hung by hand with slack at the corners.
+- **Files:** `ledroom/calib.py`, `ledroom/app.py` (`App._load_led_xy`).
+- **Tests:** `tests/test_m11_calib.py`.
+- **Notes:** `run_calibration` is hardware (PS3 Eye at `/dev/video9`, the strip): no test calls it. Import `cv2` inside it only (the `calib` extra). Set the camera with `v4l2-ctl` through `subprocess`; the PS3 Eye's controls are `auto_exposure` (1 = manual), `exposure` 0..255, `gain_automatic`, `gain` 0..63, `white_balance_automatic`. Look up the OpenCV capture API you use (implementer-web).
+
+## Checkpoint C
+
+The owner hangs the strip, runs `chase` and `rainbow` (every LED, direction, no brownout at the power cap), then `ledroom calibrate` with the PS3 Eye, and checks the written PNG.

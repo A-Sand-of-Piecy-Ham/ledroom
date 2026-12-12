@@ -67,6 +67,39 @@ def breathe(count: int, t: float, color, period_s: float = 4.0) -> np.ndarray:
     return np.tile(rgb, (count, 1))
 
 
+def rainbow(count: int, t: float, speed_hz: float = 0.1, cycles: float = 1.0) -> np.ndarray:
+    """Test effect (dumb): a rainbow scrolling along the strip.
+
+    LED i has hue (i / count * cycles - t * speed_hz) mod 1, saturation 1,
+    value 1 (hsv_to_rgb). As t grows the pattern moves toward higher indices:
+    shifting t by dt moves it count * speed_hz * dt / cycles LEDs.
+    """
+    raise NotImplementedError("M10: rainbow")
+
+
+def chase(
+    count: int, t: float, speed_leds_s: float = 30.0, length: int = 10, color=(255, 255, 255)
+) -> np.ndarray:
+    """Test effect (dumb): a lit tail running along the strip, wrapping at the end.
+
+    head = floor(t * speed_leds_s) mod count. The LED k steps behind the head
+    (index (head - k) mod count, k = 0..length-1) is color * (1 - k / length),
+    rounded; every other LED is 0. Shows the strip's direction (the head moves
+    toward higher indices) and any dead LED.
+    """
+    raise NotImplementedError("M10: chase")
+
+
+def vu(count: int, level: float, color_lo=(0, 255, 0), color_hi=(255, 0, 0)) -> np.ndarray:
+    """Test effect (reactive): a level bar growing from LED 0.
+
+    level is clipped to 0..1. The first round(level * count) LEDs are lit; LED i
+    is color_lo + (color_hi - color_lo) * i / (count - 1), rounded (count 1:
+    color_lo). The rest are 0.
+    """
+    raise NotImplementedError("M10: vu")
+
+
 def flash(rgb: np.ndarray, strength: float) -> np.ndarray:
     """Onset accent: move every channel toward 255 by 0.6 * strength (0..1, clipped).
 

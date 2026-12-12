@@ -48,6 +48,9 @@ class LedConfig:
     ma_per_channel: estimated current of one colour channel at 255, milliamps.
     idle_ma_per_led: estimated quiescent current of one dark LED, milliamps.
     brightness: global scale 0..1 applied before the current cap.
+    map: path of an LED map written by `ledroom calibrate` (M11), relative to
+        the working directory; when set, App takes LED positions from it
+        instead of spacing them evenly along path. "" means no map.
     """
 
     host: str
@@ -58,6 +61,7 @@ class LedConfig:
     ma_per_channel: float = 20.0
     idle_ma_per_led: float = 1.0
     brightness: float = 1.0
+    map: str = ""
 
 
 @dataclass(frozen=True)
