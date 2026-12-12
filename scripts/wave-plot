@@ -1,16 +1,18 @@
 #!/usr/bin/env -S uv run --with matplotlib python
-"""Plot what wave or bloom mode does with a scripted sequence of band hits, offline.
+"""Plot what wave or bloom mode does with scripted audio, offline.
 
     scripts/wave-plot [--mode wave|bloom] [--g G] [out.png]   (default out: <mode>-plot.png)
 
-Runs ledroom.wave.WaveField (wave) or BloomField (bloom) at 40 fps on N = 300
-for 8 s with these inputs:
-  t=0.5 s  band 0 hit (short)      t=1.0 s  band 6 hit (short)
-  t=2-4 s  band 3 held loud        t=5.0 s  clap: all 7 bands jump together
-                                            for one step (must inject nothing)
-and draws four panels: |psi|^2 over space and time, the RGB the strip would
-show, |psi|^2 / brightness / Re psi at a few instants, and the norm over time.
---g sets the wave-mode nonlinearity (default wave.G; 0 = linear).
+Synthesises audio (16 kHz), cuts it into 1024-sample blocks at 40 fps, runs each
+block through the real ledroom.peaks.PeakDetector, and steps ledroom.wave.WaveField
+(wave) or BloomField (bloom) on N = 300 with the tracks, for 8 s:
+  0.5-1.5 s  a single tone, 440 Hz
+  2.0-3.5 s  a four-note chord, 220 / 277 / 330 / 440 Hz
+  4.0-5.5 s  a voice-like series, 150 Hz x 1..8 with vibrato
+  6.5-6.6 s  a 100 ms white-noise clap (must inject nothing)
+and draws four panels: |psi|^2 over space and time with the track births marked, the
+RGB the strip would show, |psi|^2 / brightness / Re psi at a few instants, and the norm
+over time. --g sets the wave-mode nonlinearity (default wave.G; 0 = linear).
 matplotlib comes from `uv run --with`, so it is not a project dependency.
 """
 
@@ -22,7 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ledroom import wave  # noqa: E402
+from ledroom import peaks, wave  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("out", nargs="?")
@@ -30,32 +32,41 @@ ap.add_argument("--mode", choices=("wave", "bloom"), default="wave")
 ap.add_argument("--g", type=float, default=None, help="wave nonlinearity (default wave.G)")
 args = ap.parse_args()
 
-N, FPS, T, NB = 300, 40, 8.0, 7
+N, FPS, T, RATE, BLOCK = 300, 40, 8.0, 16000, 1024
 dt = 1.0 / FPS
 steps = int(T * FPS)
 
 
-def inputs(t: float) -> np.ndarray:
-    lv = np.full(NB, 0.05)
-    if 0.5 <= t < 0.6:
-        lv[0] = 0.9
-    if 1.0 <= t < 1.1:
-        lv[6] = 0.9
-    if 2.0 <= t < 4.0:
-        lv[3] = 0.8
-    if 5.0 <= t < 5.0 + dt:
-        lv[:] = 0.9  # clap
-    return lv
+def synth() -> np.ndarray:
+    t = np.arange(int(T * RATE)) / RATE
+    rng = np.random.default_rng(0)
+    x = 1e-4 * rng.standard_normal(t.size)  # a quiet room
+
+    def gate(a: float, b: float) -> np.ndarray:
+        return ((t >= a) & (t < b)).astype(float)
+
+    x += gate(0.5, 1.5) * 0.2 * np.sin(2 * np.pi * 440 * t)
+    x += gate(2.0, 3.5) * sum(0.1 * np.sin(2 * np.pi * f * t) for f in (220, 277.2, 330, 440))
+    phase = 2 * np.pi * np.cumsum(150.0 * (1 + 0.01 * np.sin(2 * np.pi * 5 * t))) / RATE
+    x += gate(4.0, 5.5) * sum(0.08 / np.sqrt(h) * np.sin(h * phase) for h in range(1, 9))
+    x += gate(6.5, 6.6) * 0.4 * rng.standard_normal(t.size)
+    return x
 
 
+audio = synth()
+det = peaks.PeakDetector(RATE, BLOCK)
 field = wave.BloomField(N, seed=1) if args.mode == "bloom" else wave.WaveField(N, seed=1, g=args.g)
 dens = np.zeros((steps, N))
 v = np.zeros((steps, N))
 rgb = np.zeros((steps, N, 3), np.uint8)
 re = np.zeros((steps, N))
 norm = np.zeros(steps)
+births: list[tuple[float, float]] = []  # (LED, t)
 for i in range(steps):
-    field.step(dt, inputs(i * dt))
+    end = int((i + 1) * dt * RATE)
+    found = det.update(audio[max(end - BLOCK, 0) : end], dt)
+    births += [(wave.position(p.freq_hz) * N, i * dt) for p in found if p.born]
+    field.step(dt, found)
     total = field.psi.sum(axis=0) if args.mode == "bloom" else field.psi
     dens[i] = np.abs(total) ** 2
     re[i] = total.real
@@ -66,12 +77,16 @@ for i in range(steps):
 fig, ax = plt.subplots(2, 2, figsize=(14, 10))
 extent = (0, N, T, 0)
 im = ax[0, 0].imshow(dens, aspect="auto", extent=extent, cmap="magma")
+if births:
+    bx, bt = zip(*births, strict=True)
+    ax[0, 0].scatter(bx, bt, s=14, c="c", marker="x", label="track born")
+    ax[0, 0].legend(loc="lower right", fontsize=8)
 ax[0, 0].set(title=f"{args.mode}: |psi|^2 (x = LED, y = time s)", xlabel="LED", ylabel="t (s)")
 fig.colorbar(im, ax=ax[0, 0])
 ax[0, 1].imshow(rgb, aspect="auto", extent=extent)
 ax[0, 1].set(title="strip RGB (render())", xlabel="LED", ylabel="t (s)")
 
-for ts, c in ((0.55, "C0"), (1.0, "C1"), (2.5, "C2"), (4.5, "C3"), (5.5, "C4")):
+for ts, c in ((1.0, "C0"), (2.5, "C1"), (3.4, "C2"), (4.8, "C3"), (6.8, "C4")):
     k = int(ts * FPS)
     ax[1, 0].plot(dens[k], c, label=f"|psi|^2 t={ts}")
     ax[1, 0].plot(v[k], c, ls="--", alpha=0.6)
@@ -82,11 +97,11 @@ ax[1, 0].legend(fontsize=8)
 tt = np.arange(steps) * dt
 ax[1, 1].plot(tt, norm, label="norm = sum|psi|^2 / N")
 ax[1, 1].plot(tt, dens.max(axis=1), label="max |psi|^2")
-ax[1, 1].axvline(5.0, color="r", lw=0.8, label="clap (ignored)")
+ax[1, 1].axvline(6.5, color="r", lw=0.8, label="clap (injects nothing)")
 ax[1, 1].set(title="totals over time", xlabel="t (s)")
 ax[1, 1].legend()
 
 out = args.out or f"{args.mode}-plot.png"
 fig.tight_layout()
 fig.savefig(out, dpi=90)
-print(out)
+print(out, f"births={len(births)}")

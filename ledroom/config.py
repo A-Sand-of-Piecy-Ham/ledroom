@@ -92,6 +92,8 @@ class AudioConfig:
     gate_attack_s: float = 0.03
     gate_release_s: float = 0.15
     gate_bg_smooth_s: float = 0.5
+    # An onset whose block is at least this flat is a clap: the music bars hold ~120 ms.
+    clap_flatness: float = 0.35
 
 
 @dataclass(frozen=True)

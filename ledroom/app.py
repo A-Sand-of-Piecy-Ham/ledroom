@@ -10,12 +10,13 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from . import doa, effects, features, leds, locate, pong, wave
+from . import doa, effects, features, leds, locate, peaks, pong, wave
 from .config import Config
 
 MODES = (
@@ -43,6 +44,8 @@ _BOTH_SPECTRUM_SCALE = 0.3
 
 
 _FLASH_DURATION_S = 0.05  # a blink: about two frames at 40 fps
+_CLAP_HOLD_S = 0.12  # a clap (flat-spectrum onset) freezes the music bars this long
+_FLATNESS_WINDOW_S = 2.0  # State.flatness_peak looks back this far
 
 
 def _flash_envelope(strength: float, t_onset: float, t: float) -> float:
@@ -84,6 +87,10 @@ class State:
     updated: float = 0.0
     flatness: float = 0.0  # NoiseGate spectral flatness of the latest block (live gate tuning)
     band_db: list[float] = field(default_factory=list)  # raw per-band dB, before the gate
+    peaks: list[list[float]] = field(default_factory=list)  # tonal tracks [[hz, level 0..1], ...]
+    flatness_peak: float = (
+        0.0  # max block flatness over the last 2 s (read it to tune CLAP_FLATNESS)
+    )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -203,6 +210,11 @@ class App:
             bg_smooth_s=a.gate_bg_smooth_s,
         )
         self._onsets = features.OnsetDetector(cfg.audio.rate)
+        self._peaks = peaks.PeakDetector(cfg.audio.rate, cfg.audio.block)
+        self._flat_hist: deque[tuple[float, float]] = deque()  # (t, block flatness), last 2 s
+        self._hold_until = -np.inf  # music bars frozen at _held_levels until this t (clap)
+        self._held_levels = np.zeros(bands)
+        self._prev_levels = np.zeros(bands)  # levels the bars showed on the previous step
         self._floor = features.NoiseFloor()
         self._tracker = locate.Tracker()
         self._led_xy = self._load_led_xy(cfg)
@@ -254,6 +266,11 @@ class App:
         block = first.latest(cfg.audio.block)[:, 0]
         band_db = features.band_levels(block, cfg.audio.rate, cfg.audio.band_edges_hz)
         levels = self._gate.update(block, band_db, dt)
+        found = self._peaks.update(block, dt)
+        flat = float(self._gate.flatness)
+        self._flat_hist.append((t, flat))
+        while self._flat_hist[0][0] < t - _FLATNESS_WINDOW_S:
+            self._flat_hist.popleft()
         block_db = features.rms_dbfs(block)
         floor_db = self._floor.update(block_db, dt)
         strength, fired = self._onsets.update(block, t)
@@ -262,6 +279,12 @@ class App:
         if fired:
             self._last_onset_t = t
             self._flash_strength = strength
+            if flat >= cfg.audio.clap_flatness:  # broadband transient: blink only, bars stay put
+                self._hold_until = t + _CLAP_HOLD_S
+                self._held_levels = self._prev_levels.copy()
+        if t < self._hold_until:
+            levels = self._held_levels
+        self._prev_levels = np.asarray(levels, dtype=float)
         extra: dict = {"hal_t": hal_t}
         if mode == "hue":
             extra.update(self._hue_inputs(block, t))  # M12
@@ -270,12 +293,12 @@ class App:
         if mode == "wave":
             if self._wave is None:
                 self._wave = wave.WaveField(cfg.leds.count)
-            self._wave.step(dt, levels)
+            self._wave.step(dt, found)
             extra["wave_field"] = self._wave
         if mode == "bloom":
             if self._bloom is None:
                 self._bloom = wave.BloomField(cfg.leds.count)
-            self._bloom.step(dt, levels)
+            self._bloom.step(dt, found)
             extra["wave_field"] = self._bloom
         if self.voice is not None:
             self._feed_voice(t)  # M14
@@ -333,8 +356,10 @@ class App:
             sharpness=sharp,
             position=position,
             updated=t,
-            flatness=float(self._gate.flatness),
+            flatness=flat,
             band_db=[float(v) for v in band_db],
+            peaks=[[float(p.freq_hz), float(p.level)] for p in found],
+            flatness_peak=max(f for _, f in self._flat_hist),
         )
         with self._lock:
             self._state = state
