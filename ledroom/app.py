@@ -159,7 +159,6 @@ class App:
         self._mode = "music"
         self.set_mode(cfg.service.mode)
         bands = len(cfg.audio.band_edges_hz) - 1
-        self._agc = features.Agc(bands)  # kept for callers; the bars go through the gate
         a = cfg.audio
         self._gate = features.NoiseGate(
             bands,

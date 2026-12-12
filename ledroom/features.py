@@ -231,8 +231,11 @@ class NoiseGate:
         return self._out.copy()
 
     def onset_ok(self, block_db: float, floor_db: float) -> bool:
-        """False while the block is within margin_db of the overall floor or flat as noise."""
-        return block_db >= floor_db + self._margin and self.flatness <= self._thr
+        """False while the block is within margin_db of the overall floor.
+
+        Flatness is not used: snares, hi-hats and claps are broadband.
+        """
+        return block_db >= floor_db + self._margin
 
 
 def is_voice(x: np.ndarray, rate: int, floor_db: float, margin_db: float = 10.0) -> bool:

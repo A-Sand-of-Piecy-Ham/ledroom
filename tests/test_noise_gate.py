@@ -107,9 +107,27 @@ def test_smoothing_attack_faster_than_release():
 def test_onset_suppressed_on_noise_not_on_music():
     rng = np.random.default_rng(7)
     g = _gate()
-    _step(g, _noise(rng, 0.1))
-    floor_db = -80.0
-    assert not g.onset_ok(features.rms_dbfs(_noise(rng, 0.1)), floor_db)  # flat spectrum
-    _step(g, _music(rng))
-    assert g.onset_ok(-20.0, floor_db)
-    assert not g.onset_ok(floor_db + 3.0, floor_db)  # within margin of the floor
+    floor = features.NoiseFloor()
+    for _ in range(50):  # steady noise: the block level is the floor
+        block = _noise(rng, 0.02)
+        floor_db = floor.update(features.rms_dbfs(block), DT)
+        _step(g, block)
+    assert not g.onset_ok(features.rms_dbfs(block), floor_db)
+    assert g.onset_ok(-20.0, -80.0)
+    assert not g.onset_ok(-77.0, -80.0)  # within margin of the floor
+
+
+def test_loud_white_noise_burst_still_fires_an_onset():
+    rng = np.random.default_rng(8)
+    g = _gate()
+    floor = features.NoiseFloor()
+    ons = features.OnsetDetector(RATE)
+    for i in range(50):
+        block = _noise(rng, 1e-3)
+        floor_db = floor.update(features.rms_dbfs(block), DT)
+        ons.update(block, i * DT)
+    burst = _noise(rng, 0.3)
+    _, fired = ons.update(burst, 50 * DT)
+    _step(g, burst)
+    assert g.flatness > 0.4  # broadband, like a clap
+    assert fired and g.onset_ok(features.rms_dbfs(burst), floor_db)
