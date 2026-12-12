@@ -302,7 +302,7 @@ class App:
         # Onset strength 0 here: the flash is its own layer, decaying over several frames.
         base = render(mode, t, levels, 0.0, position, self._led_xy, **extra)
         layers: list[tuple[np.ndarray, float]] = [(base, 1.0)]
-        if mode in ("music", "vu"):
+        if mode in ("music", "vu", "wave"):
             env = _flash_envelope(self._flash_strength, self._last_onset_t, t)
             if env > 0.0:
                 layers.append((np.full_like(base, 255), env))
