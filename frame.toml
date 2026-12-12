@@ -176,4 +176,4 @@ effort = "medium"
 value = 9
 estimate = "100k, 45 calls"
 test = ["uv run pytest -q --tb=short tests/test_m9_classify.py"]
-status = ""
+status = "done"
