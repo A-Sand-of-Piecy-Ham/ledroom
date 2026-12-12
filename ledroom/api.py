@@ -9,6 +9,12 @@ Routes:
                         "leds": {"count", "path"}}  (for drawing the room)
     POST /api/mode     body {"mode": "<one of MODES>"} -> 200 {"mode": ...};
                        400 {"error": ...} for a bad body or unknown mode
+    POST /api/hal      (M13) only when make_server got trigger_hal: calls it,
+                       202 {"hal": true}; with no trigger_hal it is a 404
+    GET  /api/events   (M14) only when make_server got events: long-poll,
+                       ?after=ID (default events.last_id, so a new client does not
+                       replay old ones). events.wait(after, event_timeout_s):
+                       200 {"event": name, "id": n}, or 204 with no body on timeout
     anything else      404 {"error": "not found"}
 """
 
@@ -18,7 +24,7 @@ import json
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .app import MODES, State
 from .config import Config
@@ -32,8 +38,15 @@ def make_server(
     cfg: Config,
     get_state: Callable[[], State],
     set_mode: Callable[[str], None],
+    *,
+    trigger_hal: Callable[[], None] | None = None,
+    events=None,
+    event_timeout_s: float = 30.0,
 ) -> ThreadingHTTPServer:
     """Build (not start) the server. port 0 picks a free port (tests use this).
+
+    trigger_hal (App.trigger_hal) and events (voice.EventLog, or anything with
+    last_id and wait(after_id, timeout_s)) switch on the two routes above.
 
     set_mode raises ValueError for an unknown mode; the handler turns that into 400.
     The caller runs serve_forever() in a thread and shutdown() to stop.
@@ -57,10 +70,24 @@ def make_server(
                 self._json(200, get_state().to_dict())
             elif path == "/api/config":
                 self._json(200, config_doc)
+            elif path == "/api/events" and events is not None:
+                try:
+                    after = int(parse_qs(urlsplit(self.path).query)["after"][0])
+                except (KeyError, IndexError, ValueError):
+                    after = events.last_id  # a new client does not replay old events
+                found = events.wait(after, event_timeout_s)
+                if found is None:
+                    self._send(204, "application/json", b"")
+                else:
+                    self._json(200, {"event": found[0], "id": found[1]})
             else:
                 self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if urlsplit(self.path).path == "/api/hal" and trigger_hal is not None:
+                trigger_hal()
+                self._json(202, {"hal": True})
+                return
             if urlsplit(self.path).path != "/api/mode":
                 self._json(404, {"error": "not found"})
                 return

@@ -1,4 +1,4 @@
-.venv/
+.venv
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -7,3 +7,4 @@ __pycache__/
 /config/room.toml
 /data/
 /.claude/worktrees/
+models/

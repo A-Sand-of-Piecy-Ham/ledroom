@@ -44,6 +44,16 @@ def band_levels(x: np.ndarray, rate: int, edges_hz) -> np.ndarray:
     return out
 
 
+def spectral_centroid(frame: np.ndarray, rate: int) -> float:
+    """Magnitude-weighted mean frequency of one mono frame, in Hz (the "brightness" of a sound).
+
+    m = |rfft(frame * hann)|; centroid = sum(f * m) / sum(m) over the rfft bins.
+    Returns 0.0 when sum(m) < 1e-9 (silence). A steady sine at f gives about f
+    (within 2% for f well inside 0..rate/2 and a frame of 512 samples or more).
+    """
+    raise NotImplementedError("M12: spectral_centroid")
+
+
 class Agc:
     """Per-band automatic gain: maps dB levels to 0..1 against a decaying peak.
 

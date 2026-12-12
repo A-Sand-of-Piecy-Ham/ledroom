@@ -1,0 +1,282 @@
+"""Camera calibration of LED positions (M11).
+
+The PS3 Eye watches the strip while its LEDs light one at a time. Each LED's
+image position, found against a dark reference frame, gives a track through
+the image. The track's sharpest turns are the strip's corners, which match the
+interior points of `leds.path`. LEDs between two corners are spaced evenly in
+the room, so slack or uneven hanging at one corner no longer shifts every LED
+after it. The result, (count, 2) room metres, goes to a JSON map that App uses
+in place of `leds.led_positions` when `leds.map` is set.
+
+Only `run_calibration` touches hardware (the camera, the strip). It imports
+cv2 at call time, like sounddevice in capture.py, so tests and the service run
+without OpenCV. Everything else is plain numpy.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import numpy as np
+
+# v4l2-ctl controls, in order: the manual switches must be set before exposure
+# and gain, which the driver marks inactive while the automatic modes are on.
+# Low exposure and gain keep a lit LED a small spot, not a bloom.
+_CAMERA_CONTROLS = (
+    "auto_exposure=1",
+    "gain_automatic=0",
+    "white_balance_automatic=0",
+    "exposure=30",
+    "gain=8",
+)
+_FLUSH_GRABS = 5  # frames dequeued before the one kept (V4L2 queues up to 4)
+
+
+def _fill_track(uv: np.ndarray) -> np.ndarray:
+    """uv with NaN rows filled by linear interpolation over the index (ends: nearest seen)."""
+    uv = np.asarray(uv, dtype=float)
+    seen = ~np.isnan(uv).any(axis=1)
+    if seen.sum() < 2:
+        raise ValueError("need at least 2 seen LEDs to find corners")
+    idx = np.arange(len(uv))
+    return np.stack([np.interp(idx, idx[seen], uv[seen, k]) for k in range(2)], axis=1)
+
+
+def led_centroid(on, off, min_contrast: float = 30.0, radius: int = 6):
+    """Image position of the one lit LED, or None when it is not seen.
+
+    on, off: (H, W) or (H, W, 3) frames, uint8 or float; colour frames are
+    averaged over channels to grey. d = grey(on) - grey(off), negatives set to
+    0. If d.max() < min_contrast, returns None. Otherwise returns (u, v) =
+    (column, row) in pixels, floats: the d-weighted centroid of the pixels
+    within `radius` pixels (Chebyshev distance) of the brightest pixel whose d
+    is at least 0.5 * d.max(). A bright spot further away (a reflection, a
+    second light) does not move the result.
+    """
+    on = np.asarray(on, dtype=float)
+    off = np.asarray(off, dtype=float)
+    if on.ndim == 3:
+        on = on.mean(axis=2)
+    if off.ndim == 3:
+        off = off.mean(axis=2)
+    d = np.clip(on - off, 0.0, None)
+    peak = float(d.max())
+    if peak < min_contrast:
+        return None
+    r0, c0 = np.unravel_index(int(np.argmax(d)), d.shape)
+    rlo, rhi = max(0, r0 - radius), min(d.shape[0], r0 + radius + 1)
+    clo, chi = max(0, c0 - radius), min(d.shape[1], c0 + radius + 1)
+    win = d[rlo:rhi, clo:chi]
+    w = np.where(win >= 0.5 * peak, win, 0.0)
+    rows, cols = np.mgrid[rlo:rhi, clo:chi]
+    total = w.sum()
+    return float((w * cols).sum() / total), float((w * rows).sum() / total)
+
+
+def find_corners(uv, n_corners: int, smooth: int = 5) -> list[int]:
+    """LED indices of the strip's corners, from its track through the image.
+
+    uv: (N, 2) floats, a NaN row for each LED not seen. Missing rows are filled
+    by linear interpolation over the LED index (before the first or after the
+    last seen LED: the nearest seen one). Fewer than 2 seen rows: ValueError.
+    The filled track p is smoothed by a centred moving average of `smooth`
+    samples (the window shrinks at the ends). The turning angle at i, for
+    smooth <= i < N - smooth, is the angle in radians between p[i] -
+    p[i - smooth] and p[i + smooth] - p[i] (0 where either is zero length).
+    Returns up to n_corners indices, ascending: taken greedily by largest
+    turning angle, skipping any within 2 * smooth of one already taken.
+    n_corners == 0 returns [].
+    """
+    uv = np.asarray(uv, dtype=float)
+    if n_corners == 0:
+        return []
+    p = _fill_track(uv)
+    n = len(p)
+    half = smooth // 2
+    csum = np.vstack([np.zeros((1, 2)), np.cumsum(p, axis=0)])
+    lo = np.clip(np.arange(n) - half, 0, n)
+    hi = np.clip(np.arange(n) + half + 1, 0, n)
+    q = (csum[hi] - csum[lo]) / (hi - lo)[:, None]
+    turn = np.zeros(n)
+    for i in range(smooth, n - smooth):
+        a = q[i] - q[i - smooth]
+        b = q[i + smooth] - q[i]
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        if na > 0 and nb > 0:
+            turn[i] = np.arccos(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+    taken: list[int] = []
+    for i in np.argsort(-turn, kind="stable"):
+        if len(taken) == n_corners:
+            break
+        if smooth <= i < n - smooth and all(abs(int(i) - t) >= 2 * smooth for t in taken):
+            taken.append(int(i))
+    return sorted(taken)
+
+
+def positions_from_corners(path, count: int, corners) -> np.ndarray:
+    """Room (x, y) of every LED, given which LED sits at each interior path point.
+
+    path: K >= 2 points (x, y) in metres. corners: K - 2 LED indices matching
+    path[1:-1]. LED 0 is at path[0], LED count - 1 at path[-1], and LED
+    corners[k] at path[k + 1]; the LEDs between two such anchors are evenly
+    spaced on the straight segment joining them. Returns (count, 2) floats.
+    ValueError if len(corners) != K - 2, or the corners are not strictly
+    increasing and strictly inside (0, count - 1).
+    """
+    path = np.asarray(path, dtype=float)
+    corners = [int(c) for c in corners]
+    if len(path) < 2 or len(corners) != len(path) - 2:
+        raise ValueError(f"path of {len(path)} points needs {max(len(path) - 2, 0)} corners")
+    anchors = [0, *corners, count - 1]
+    if count < 2 or any(b <= a for a, b in zip(anchors, anchors[1:], strict=False)):
+        raise ValueError(f"corners must be strictly increasing inside (0, {count - 1}): {corners}")
+    out = np.empty((count, 2))
+    for k, (a, b) in enumerate(zip(anchors, anchors[1:], strict=False)):
+        s = np.linspace(0.0, 1.0, b - a + 1)[:, None]
+        out[a : b + 1] = path[k] + s * (path[k + 1] - path[k])
+    return out
+
+
+def save_map(path, led_xy, uv=None) -> None:
+    """Write an LED map: JSON {"count": N, "led_xy": [[x, y], ...]} and, when
+    uv is given, "uv": [[u, v] or null, ...] (image positions, null for an LED
+    not seen; kept for inspection only)."""
+    doc: dict = {"count": len(led_xy), "led_xy": np.asarray(led_xy, dtype=float).tolist()}
+    if uv is not None:
+        doc["uv"] = [
+            None if np.isnan(row).any() else [float(row[0]), float(row[1])]
+            for row in np.asarray(uv, dtype=float)
+        ]
+    Path(path).write_text(json.dumps(doc))
+
+
+def load_map(path, count: int) -> np.ndarray:
+    """Read an LED map written by save_map. Returns led_xy as (count, 2) floats.
+    ValueError if the file's count is not `count`. OSError if it is missing."""
+    doc = json.loads(Path(path).read_text())
+    if doc.get("count") != count:
+        raise ValueError(f"{path}: map has {doc.get('count')} LEDs, expected {count}")
+    xy = np.asarray(doc["led_xy"], dtype=float)
+    if xy.shape != (count, 2):
+        raise ValueError(f"{path}: led_xy has shape {xy.shape}, expected ({count}, 2)")
+    return xy
+
+
+def run_calibration(
+    cfg,
+    device: str = "/dev/video9",
+    out: str = "config/led_map.json",
+    level: int = 80,
+    settle_s: float = 0.12,
+) -> int:
+    """`ledroom calibrate`: light each LED in turn, find it in the camera, write the map.
+
+    Hardware; never called by tests (checked by the owner at Checkpoint C).
+    1. Fix the camera: `v4l2-ctl -d DEVICE` with auto_exposure=1 (manual),
+       gain_automatic=0, white_balance_automatic=0, and a low exposure and
+       gain so a lit LED is a small spot, not a bloom. Open it with cv2.
+    2. Through a DdpSender to cfg.leds.host: all LEDs off; the off frame is
+       the per-pixel median of 3 grabs.
+    3. For each LED i: send only LED i at (level, level, level), wait
+       settle_s, discard the frames the camera buffered meanwhile, grab one,
+       led_centroid(on, off). Print progress every 50 LEDs.
+    4. Print how many LEDs were seen. If fewer than half: print why that may
+       be (camera placement, exposure) and return 1 without writing a map.
+    5. find_corners(uv, len(cfg.leds.path) - 2), positions_from_corners, then
+       save_map(out, led_xy, uv). Also write out with suffix .png: the off
+       frame with each seen LED's index drawn every 10 LEDs and each corner
+       circled, for the owner to check. Print the corner indices.
+    Leaves the strip dark and the camera released, also on error or Ctrl-C.
+    Returns 0 on success.
+    """
+    import cv2
+
+    from .ddp import DdpSender
+
+    n = cfg.leds.count
+    dark = np.zeros((n, 3), np.uint8)
+    sender = DdpSender(cfg.leds.host, cfg.leds.port)
+    cap = None
+    try:
+        try:
+            for ctl in _CAMERA_CONTROLS:
+                subprocess.run(
+                    ["v4l2-ctl", "-d", device, "-c", ctl], check=True, capture_output=True
+                )
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"cannot set camera controls with v4l2-ctl: {e}")
+            return 1
+        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            print(f"cannot open camera {device}")
+            return 1
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # a hint; V4L2 may keep its 4 buffers
+
+        def grab():
+            # grab() only dequeues a buffer: it returns at once while old frames are queued
+            # and blocks for a fresh one when the queue is empty, so the last grab is new.
+            for _ in range(_FLUSH_GRABS):
+                if not cap.grab():
+                    raise RuntimeError("camera returned no frame")
+            ok, frame = cap.retrieve()
+            if not ok:
+                raise RuntimeError("camera returned no frame")
+            return frame
+
+        sender.send(dark)
+        time.sleep(0.5)
+        grab()  # let the new exposure settings take effect
+        off = np.median(np.stack([grab() for _ in range(3)]), axis=0).astype(np.uint8)
+
+        uv = np.full((n, 2), np.nan)
+        lit = np.zeros((n, 3), np.uint8)
+        for i in range(n):
+            lit[:] = 0
+            lit[i] = (level, level, level)
+            sender.send(lit)
+            time.sleep(settle_s)
+            found = led_centroid(grab(), off)
+            if found is not None:
+                uv[i] = found
+            if (i + 1) % 50 == 0:
+                print(f"{i + 1}/{n} LEDs done")
+        sender.send(dark)
+
+        seen = int((~np.isnan(uv[:, 0])).sum())
+        print(f"seen {seen} of {n} LEDs")
+        if seen < n / 2:
+            print(
+                "fewer than half of the LEDs were found: check that the camera sees the whole "
+                "strip, and the exposure, gain (v4l2-ctl --list-ctrls), level and room light"
+            )
+            return 1
+        corners = find_corners(uv, len(cfg.leds.path) - 2)
+        led_xy = positions_from_corners(cfg.leds.path, n, corners)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        save_map(out, led_xy, uv)
+
+        img = off.copy() if off.ndim == 3 else cv2.cvtColor(off, cv2.COLOR_GRAY2BGR)
+        filled = _fill_track(uv)
+        for i in range(0, n, 10):
+            if not np.isnan(uv[i, 0]):
+                pt = (int(round(uv[i, 0])), int(round(uv[i, 1])))
+                cv2.circle(img, pt, 2, (0, 255, 0), -1)
+                cv2.putText(img, str(i), pt, cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 255), 1)
+        for c in corners:
+            pt = (int(round(filled[c, 0])), int(round(filled[c, 1])))
+            cv2.circle(img, pt, 10, (0, 0, 255), 2)
+        png = str(Path(out).with_suffix(".png"))
+        cv2.imwrite(png, img)
+        print(f"corner LEDs: {corners}")
+        print(f"wrote {out} and {png}")
+        return 0
+    finally:
+        try:
+            sender.send(dark)
+        finally:
+            sender.close()
+            if cap is not None:
+                cap.release()

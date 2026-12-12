@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Kinect motion watcher: sleeps the lights when the room is still, scares on wake.
+
+Not part of the frame (owner's "minimal usage" request, 2026-12-12); talks to
+the running ledroom service over its HTTP API only.
+
+- No motion for SLEEP_AFTER_S: mode "off".
+- Motion while asleep: back to the mode that was on before sleep. If asleep
+  at least SCARE_AFTER_S, wait SCARE_DELAY_S first, then trigger the HAL
+  sequence (POST /api/hal), which restores the previous mode itself.
+
+Run on the Pi: .venv/bin/python scripts/motion-watch [--device 8]
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import time
+import urllib.request
+
+import cv2
+
+API = "http://127.0.0.1:8437"
+SLEEP_AFTER_S = 10 * 60
+SCARE_AFTER_S = 20 * 60
+SCARE_DELAY_S = 3.0
+DIFF_LEVEL = 25  # grey-level change that counts a pixel as moved
+MOVED_FRACTION = 0.01  # share of moved pixels that counts as motion
+# Pi playback: the PiCar-X Robot HAT speaker is an I2S amp that appears as the
+# hifiberry-dac card once config.txt has dtoverlay=hifiberry-dac (2026-12-12);
+# plughw converts rate/channels. The amp is off until GPIO 20 is driven high
+# (SunFounder robot_hat's enable_speaker; unverified on this HAT revision).
+AUDIO_DEVICE = "plughw:CARD=sndrpihifiberry,DEV=0"
+SPEAKER_ENABLE = ["pinctrl", "set", "20", "op", "dh"]
+SCARE_WAV = os.path.expanduser("~/ledroom/sounds/scare.wav")
+
+
+def play_scare():
+    """Start the voice line without waiting; a missing file or aplay never stops the watcher."""
+    try:
+        subprocess.run(SPEAKER_ENABLE, check=False, capture_output=True, timeout=2)
+        subprocess.Popen(
+            ["aplay", "-q", "-D", AUDIO_DEVICE, SCARE_WAV],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"scare audio failed: {e}", flush=True)
+
+
+def post(path, body=None):
+    data = json.dumps(body).encode() if body is not None else b""
+    req = urllib.request.Request(API + path, data=data, method="POST")
+    with urllib.request.urlopen(req, timeout=3) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def current_mode():
+    with urllib.request.urlopen(API + "/api/status", timeout=3) as r:
+        return json.loads(r.read()).get("mode", "music")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--device", type=int, default=8, help="Kinect RGB /dev/videoN")
+    args = ap.parse_args()
+    cap = cv2.VideoCapture(args.device, cv2.CAP_V4L2)
+    prev = None
+    last_motion = time.monotonic()
+    asleep_since = None
+    wake_mode = "music"
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            time.sleep(1)
+            continue
+        grey = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
+        now = time.monotonic()
+        if prev is not None:
+            moved = (cv2.absdiff(grey, prev) > DIFF_LEVEL).mean()
+            if moved > MOVED_FRACTION:
+                last_motion = now
+                if asleep_since is not None:
+                    slept = now - asleep_since
+                    asleep_since = None
+                    if slept >= SCARE_AFTER_S:
+                        time.sleep(SCARE_DELAY_S)  # stay dark, then strike
+                    # set the wake mode first: trigger_hal restores whatever is on
+                    post("/api/mode", {"mode": wake_mode})
+                    if slept >= SCARE_AFTER_S:
+                        play_scare()
+                        post("/api/hal")
+                    print(f"wake after {slept:.0f}s", flush=True)
+            elif asleep_since is None and now - last_motion > SLEEP_AFTER_S:
+                try:
+                    wake_mode = current_mode()
+                except Exception:
+                    wake_mode = "music"
+                post("/api/mode", {"mode": "off"})
+                asleep_since = now
+                print("sleep", flush=True)
+        prev = grey
+        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    main()
