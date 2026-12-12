@@ -8,7 +8,7 @@ from ledroom import app, effects
 def test_envelope_decays_over_frames():
     env = [app._flash_envelope(0.8, 1.0, 1.0 + k * 0.025) for k in range(12)]
     assert env[0] == 0.8
-    assert all(a > b for a, b in zip(env, env[1:]))
+    assert all(a > b for a, b in zip(env, env[1:], strict=False))
     assert env[-1] < 0.2 * env[0]  # ~0.3 s later it has mostly gone
     assert app._flash_envelope(0.8, 1.0, 0.5) == 0.0  # before the onset
 
