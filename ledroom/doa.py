@@ -7,6 +7,7 @@ front from back, which is why arrays are mounted against walls.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import numpy as np
@@ -59,25 +60,38 @@ def srp_phat(
     the convention above (a source at theta delays mic m by -x_m sin(theta)/c).
     """
     frames = np.asarray(frames, dtype=float)
-    mic_x = np.asarray(mic_x, dtype=float)
-    thetas = np.asarray(thetas_deg, dtype=float)
     n, m = frames.shape
-    spec = np.fft.rfft(frames * np.hanning(n)[:, None], axis=0)  # (bins, M)
+    thetas = np.asarray(thetas_deg, dtype=float)
+    window, band, pairs, steer = _srp_tables(
+        n, rate, tuple(float(x) for x in mic_x), thetas.tobytes(), fmin, fmax, c
+    )
+    spec = np.fft.rfft(frames * window[:, None], axis=0)[band]  # (bins, M)
+    i, j = pairs
+    cross = spec[:, i] * np.conj(spec[:, j])  # (bins, P)
+    r = cross / (np.abs(cross) + 1e-12)
+    # sum over pairs p and bins b of Re(r[b, p] * steer[p, b, k])
+    return np.real(np.einsum("bp,pbk->k", r, steer))
+
+
+@functools.lru_cache(maxsize=16)
+def _srp_tables(n, rate, mic_x, thetas_bytes, fmin, fmax, c):
+    """Everything in srp_phat that depends only on the geometry and grid, built
+    once per (window length, rate, array, grid, band): the Hann window, the band
+    mask, the mic pairs i < j, and steer[p, b, k] = exp(-2j pi f_b (x_i - x_j)
+    sin(theta_k) / c). Rebuilding steer on every call was ~90% of the cost
+    (26 ms per bearing on the Pi 5, 2026-12-12)."""
     freqs = np.fft.rfftfreq(n, 1.0 / rate)
     band = (freqs >= fmin) & (freqs <= fmax)
     if not band.any():
         raise ValueError("no rfft bins between fmin and fmax")
-    spec, f = spec[band], freqs[band]
-    sin_t = np.sin(np.radians(thetas))  # (K,)
-    power = np.zeros(len(thetas))
-    for i in range(m - 1):
-        for j in range(i + 1, m):
-            cross = spec[:, i] * np.conj(spec[:, j])
-            r = cross / (np.abs(cross) + 1e-12)  # (bins,)
-            # exp(-2j pi f (x_i - x_j) sin(theta) / c), shape (bins, K)
-            steer = np.exp(-2j * np.pi * np.outer(f, sin_t) * (mic_x[i] - mic_x[j]) / c)
-            power += np.real(r @ steer)
-    return power
+    f = freqs[band]
+    x = np.asarray(mic_x)
+    i, j = np.triu_indices(len(x), k=1)
+    sin_t = np.sin(np.radians(np.frombuffer(thetas_bytes)))
+    delay = (x[i] - x[j])[:, None, None] * f[None, :, None] * sin_t[None, None, :]
+    steer = np.exp(-2j * np.pi * delay / c)
+    steer.setflags(write=False)
+    return np.hanning(n), band, (i, j), steer
 
 
 def estimate_bearing(
