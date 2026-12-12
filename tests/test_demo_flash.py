@@ -1,15 +1,14 @@
-"""Onset flash envelope and layer composition in app.py (demo hardening, 2026-12-12)."""
+"""Onset blink and layer composition in app.py (demo hardening, 2026-12-12)."""
 
 import numpy as np
 
 from ledroom import app, effects
 
 
-def test_envelope_decays_over_frames():
-    env = [app._flash_envelope(0.8, 1.0, 1.0 + k * 0.025) for k in range(12)]
-    assert env[0] == 0.8
-    assert all(a > b for a, b in zip(env, env[1:], strict=False))
-    assert env[-1] < 0.2 * env[0]  # ~0.3 s later it has mostly gone
+def test_blink_is_hard_and_two_frames_long():
+    env = [app._flash_envelope(0.8, 1.0, 1.0 + k * 0.025) for k in range(6)]
+    assert env[:2] == [0.8, 0.8]  # two frames at 40 fps, full strength, no decay
+    assert env[2:] == [0.0] * 4
     assert app._flash_envelope(0.8, 1.0, 0.5) == 0.0  # before the onset
 
 
