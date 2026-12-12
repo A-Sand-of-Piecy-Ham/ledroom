@@ -1,0 +1,16 @@
+[Unit]
+Description=ledroom motion watcher: sleep the lights when the room is still, scare on wake
+After=ledroom.service
+Wants=ledroom.service
+
+[Service]
+Type=simple
+User=user
+SupplementaryGroups=audio video
+WorkingDirectory=/home/user/ledroom
+ExecStart=/usr/bin/python3 -u scripts/motion-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

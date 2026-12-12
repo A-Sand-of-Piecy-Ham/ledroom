@@ -40,6 +40,28 @@ _IDLE_COLOR = (20, 40, 120)
 _BOTH_SPECTRUM_SCALE = 0.3
 
 
+_FLASH_TAU_S = 0.12  # decay time constant of the onset flash envelope
+_FLASH_MIN = 0.004  # envelope below this is invisible at 8 bits; skip the layer
+
+
+def _flash_envelope(strength: float, t_onset: float, t: float) -> float:
+    """Onset flash alpha at time t: strength of the last onset * exp(-(t - t_onset) / tau)."""
+    if t < t_onset:
+        return 0.0
+    return min(max(float(strength), 0.0), 1.0) * float(np.exp(-(t - t_onset) / _FLASH_TAU_S))
+
+
+def _composite(layers: list[tuple[np.ndarray, float]]) -> np.ndarray:
+    """Apply (layer_rgb, alpha) pairs in order, each replacing toward its colour:
+    out = out * (1 - alpha) + layer * alpha. The first layer is the base. Later
+    layers (flash, HAL, game overlays) sit on top and dominate lit pixels."""
+    out = np.asarray(layers[0][0], dtype=np.float64)
+    for rgb, alpha in layers[1:]:
+        a = min(max(float(alpha), 0.0), 1.0)
+        out = out * (1.0 - a) + np.asarray(rgb, dtype=np.float64) * a
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
 @dataclass
 class State:
     """Snapshot the app publishes once per frame; the API serves it as JSON.
@@ -58,6 +80,8 @@ class State:
     sharpness: dict[str, float] = field(default_factory=dict)
     position: tuple[float, float] | None = None
     updated: float = 0.0
+    flatness: float = 0.0  # NoiseGate spectral flatness of the latest block (live gate tuning)
+    band_db: list[float] = field(default_factory=list)  # raw per-band dB, before the gate
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -148,6 +172,7 @@ class App:
         self._depth_factory = depth_factory
         self._depth = None  # opened by M15 on first use
         self._last_onset_t = -np.inf  # t of the latest onset, for hue's ripple
+        self._flash_strength = 0.0  # strength of the latest onset, for the flash envelope
         self._hal_start: float | None = None  # clock() at trigger; None = not active
         self._hal_prev_mode = "music"
         self._voice_last_t: float | None = None  # t of the last _feed_voice call
@@ -232,6 +257,7 @@ class App:
             strength, fired = 0.0, False
         if fired:
             self._last_onset_t = t
+            self._flash_strength = strength
         extra: dict = {"hal_t": hal_t}
         if mode == "hue":
             extra.update(self._hue_inputs(block, t))  # M12
@@ -266,7 +292,14 @@ class App:
         est = self._tracker.update(fix, t)
         position = None if est is None else (float(est[0]), float(est[1]))
 
-        rgb = render(mode, t, levels, strength, position, self._led_xy, **extra)
+        # Onset strength 0 here: the flash is its own layer, decaying over several frames.
+        base = render(mode, t, levels, 0.0, position, self._led_xy, **extra)
+        layers: list[tuple[np.ndarray, float]] = [(base, 1.0)]
+        if mode in ("music", "vu"):
+            env = _flash_envelope(self._flash_strength, self._last_onset_t, t)
+            if env > _FLASH_MIN:
+                layers.append((np.full_like(base, 255), env))
+        rgb = _composite(layers)
         scaled = np.round(rgb.astype(np.float64) * min(max(cfg.leds.brightness, 0.0), 1.0))
         frame = leds.limit_current(
             scaled.astype(np.uint8),
@@ -286,6 +319,8 @@ class App:
             sharpness=sharp,
             position=position,
             updated=t,
+            flatness=float(self._gate.flatness),
+            band_db=[float(v) for v in band_db],
         )
         with self._lock:
             self._state = state
