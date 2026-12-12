@@ -161,14 +161,14 @@ def hue_wash(
 # One place for the timeline, in seconds since the trigger. The PC audio
 # (pc/render_hal_audio.py FLASH_START_S) must equal HAL_DARK_S.
 
-HAL_DARK_S = 1.5  # all dark
+HAL_DARK_S = 5.0  # all dark; covers the ~4.5 s spoken line, which starts on the same event
 HAL_FLASH_COUNT = 3  # full-strip red flashes
 HAL_FLASH_ON_S = 0.5
 HAL_FLASH_OFF_S = 0.5
 HAL_FLASH_COLOR = (255, 0, 0)
-HAL_EYE_START_S = HAL_DARK_S + HAL_FLASH_COUNT * (HAL_FLASH_ON_S + HAL_FLASH_OFF_S)  # 4.5
+HAL_EYE_START_S = HAL_DARK_S + HAL_FLASH_COUNT * (HAL_FLASH_ON_S + HAL_FLASH_OFF_S)  # 8.0
 HAL_EYE_DURATION_S = 30.0
-HAL_TOTAL_S = HAL_EYE_START_S + HAL_EYE_DURATION_S  # 34.5: hal_frame is None from here
+HAL_TOTAL_S = HAL_EYE_START_S + HAL_EYE_DURATION_S  # 38.0: hal_frame is None from here
 HAL_EYE_PERIOD_S = 8.0  # one sweep to the far end and back
 HAL_BLINK_EVERY_S = 3.0
 HAL_BLINK_S = 0.15  # time the eye is shut in each blink
