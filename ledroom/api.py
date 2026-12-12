@@ -14,11 +14,16 @@ Routes:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from .app import State
+from .app import MODES, State
 from .config import Config
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def make_server(
@@ -33,4 +38,62 @@ def make_server(
     set_mode raises ValueError for an unknown mode; the handler turns that into 400.
     The caller runs serve_forever() in a thread and shutdown() to stop.
     """
-    raise NotImplementedError("M7: make_server")
+    index = (_STATIC_DIR / "index.html").read_bytes()
+    config_doc = {
+        "modes": list(MODES),
+        "arrays": [
+            {"name": a.name, "position": list(a.position), "facing_deg": a.facing_deg}
+            for a in cfg.arrays
+        ],
+        "leds": {"count": cfg.leds.count, "path": [list(p) for p in cfg.leds.path]},
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/":
+                self._send(200, "text/html; charset=utf-8", index)
+            elif path == "/api/status":
+                self._json(200, get_state().to_dict())
+            elif path == "/api/config":
+                self._json(200, config_doc)
+            else:
+                self._json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if urlsplit(self.path).path != "/api/mode":
+                self._json(404, {"error": "not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+                body = json.loads(self.rfile.read(length))
+            except ValueError as e:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+                self._json(400, {"error": f"bad body: {e}"})
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("mode"), str):
+                self._json(400, {"error": 'body must be {"mode": "<string>"}'})
+                return
+            mode = body["mode"]
+            try:
+                set_mode(mode)
+            except ValueError:
+                self._json(400, {"error": f"unknown mode: {mode}"})
+                return
+            self._json(200, {"mode": mode})
+
+        def _json(self, code: int, obj: object) -> None:
+            self._send(code, "application/json", json.dumps(obj).encode())
+
+        def _send(self, code: int, ctype: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass  # the dashboard polls several times a second; keep the service log quiet
+
+    return ThreadingHTTPServer((host, port), Handler)

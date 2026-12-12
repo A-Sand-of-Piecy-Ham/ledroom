@@ -143,7 +143,7 @@ effort = "medium"
 value = 6
 estimate = "80k, 40 calls"
 test = ["uv run pytest -q --tb=short tests/test_m7_api.py"]
-status = ""
+status = "done"
 
 # M8 has no stubs of its own (it writes deploy files and a README section), so
 # stub_tag is left out; the stub gate then looks for "M8" and finds none.
