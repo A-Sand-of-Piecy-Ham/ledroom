@@ -1,0 +1,103 @@
+#!/usr/bin/env -S uv run --with matplotlib python
+"""Live view of wave mode on the PC, driven by the Pi's real audio levels.
+
+    scripts/wave-live [--url http://smallpi:8437] [--fps 30] [--history 8]
+
+Polls /api/status for the band levels and onset flag, steps a local copy of
+ledroom.wave.WaveField with them, and draws: the strip as it would look, |psi|^2
+and brightness along the strip, the band levels, and a scrolling waterfall of
+the last few seconds. The field runs from this checkout's wave.py, so a tuning
+edit shows on the next start without deploying. It is not the Pi's own field
+(different random draws), and an onset that fires between two polls is missed.
+"""
+
+import argparse
+import json
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.animation import FuncAnimation
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import wave  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--url", default="http://smallpi:8437")
+ap.add_argument("--fps", type=float, default=30.0)
+ap.add_argument("--history", type=float, default=8.0, help="waterfall length, seconds")
+ap.add_argument("--n", type=int, default=300, help="LED count")
+args = ap.parse_args()
+
+latest = {"levels": [0.0] * 7, "onset": False}
+onset_seen = threading.Event()
+
+
+def poll() -> None:
+    """Fetch status as fast as the Pi answers; latch onsets so the draw loop sees them."""
+    while True:
+        try:
+            with urllib.request.urlopen(args.url + "/api/status", timeout=1) as r:
+                d = json.load(r)
+            latest["levels"] = d.get("levels") or latest["levels"]
+            if d.get("onset"):
+                onset_seen.set()
+        except OSError:
+            time.sleep(0.5)
+
+
+threading.Thread(target=poll, daemon=True).start()
+
+field = wave.WaveField(args.n)
+rows = int(args.history * args.fps)
+fall = np.zeros((rows, args.n, 3), np.uint8)
+x = np.arange(args.n)
+
+fig = plt.figure(figsize=(13, 8))
+gs = fig.add_gridspec(4, 4)
+ax_strip = fig.add_subplot(gs[0, :3])
+ax_line = fig.add_subplot(gs[1, :3])
+ax_fall = fig.add_subplot(gs[2:, :3])
+ax_bands = fig.add_subplot(gs[:, 3])
+im_strip = ax_strip.imshow(np.zeros((1, args.n, 3), np.uint8), aspect="auto")
+ax_strip.set(title="strip", yticks=[])
+(l_dens,) = ax_line.plot(x, np.zeros(args.n), label="|psi|^2")
+(l_v,) = ax_line.plot(x, np.zeros(args.n), "--", label="brightness v")
+ax_line.set(ylim=(0, 1.5), xlim=(0, args.n))
+ax_line.legend(loc="upper right")
+im_fall = ax_fall.imshow(fall, aspect="auto", extent=(0, args.n, args.history, 0))
+ax_fall.set(ylabel="seconds ago", xlabel="LED")
+bars = ax_bands.bar(range(7), np.zeros(7))
+ax_bands.axhline(wave.THRESHOLD, color="r", lw=0.8)
+ax_bands.set(ylim=(0, 1.2), title="band levels (red = THRESHOLD)")
+last_t = [time.monotonic()]
+
+
+def frame(_):
+    now = time.monotonic()
+    dt, last_t[0] = min(now - last_t[0], 0.1), now
+    onset = onset_seen.is_set()
+    onset_seen.clear()
+    levels = np.asarray(latest["levels"], float)
+    field.step(dt, levels, onset=onset)
+    rgb = field.render()
+    fall[1:] = fall[:-1]
+    fall[0] = rgb
+    dens = np.abs(field.psi) ** 2
+    im_strip.set_data(rgb[None])
+    l_dens.set_ydata(dens)
+    l_v.set_ydata(1.0 - np.exp(-dens / wave.SATURATION))
+    im_fall.set_data(fall)
+    for b, h in zip(bars, levels, strict=False):
+        b.set_height(h)
+    ax_strip.set_title("strip  (ONSET)" if onset else "strip")
+    return ()
+
+
+anim = FuncAnimation(fig, frame, interval=1000 / args.fps, cache_frame_data=False)
+fig.tight_layout()
+plt.show()
