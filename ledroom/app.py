@@ -433,6 +433,37 @@ def run_doa_monitor(config_path: str) -> int:
             s.stop()
 
 
+def _voice_settings(config_path: str) -> tuple[str, str]:
+    """(model_dir, array) from the optional `[voice]` table of the config file
+    (keys `model_dir`, `array`; defaults below). A relative model_dir is taken
+    from the repo root. Read apart from load_config so Config stays unchanged."""
+    import tomllib
+
+    with open(config_path, "rb") as f:
+        v = tomllib.load(f).get("voice", {})
+    model_dir = Path(str(v.get("model_dir", "models/vosk-model-small-en-us-0.15")))
+    if not model_dir.is_absolute():
+        model_dir = Path(__file__).resolve().parent.parent / model_dir
+    return str(model_dir), str(v.get("array", "eye"))
+
+
+def _build_voice(config_path: str, rate: int, log=None):
+    """A PhraseSpotter, or None when the model dir is absent or vosk/model load
+    fails (a warning goes to stderr). Voice must never stop the lights."""
+    log = log or (lambda m: print(m, file=sys.stderr))
+    try:
+        model_dir, _ = _voice_settings(config_path)
+        if not Path(model_dir).is_dir():
+            log(f"ledroom run: voice off, no model at {model_dir}")
+            return None
+        from .voice import PhraseSpotter
+
+        return PhraseSpotter(model_dir, rate=rate)
+    except Exception as e:  # vosk missing, bad model, bad [voice] table
+        log(f"ledroom run: voice off ({type(e).__name__}: {e})")
+        return None
+
+
 def run_service(config_path: str, replay: str | None = None) -> int:
     """`ledroom run`: load the config, build the sources (live ArrayStreams, or a
     FileSource per <array name>.wav in `replay`), a DdpSender, the App and the HTTP
@@ -468,9 +499,23 @@ def run_service(config_path: str, replay: str | None = None) -> int:
                 s.start()
             sources = streams
         sender = DdpSender(cfg.leds.host, cfg.leds.port)
-        app = App(cfg, sources, sender)
+        from .voice import EventLog
+
+        events = EventLog()
+        voice = _build_voice(config_path, cfg.audio.rate)
+        try:
+            voice_array = _voice_settings(config_path)[1]
+        except Exception:
+            voice_array = "eye"
+        app = App(cfg, sources, sender, events=events, voice=voice, voice_array=voice_array)
         server = make_server(
-            cfg.service.api_host, cfg.service.api_port, cfg, lambda: app.state, app.set_mode
+            cfg.service.api_host,
+            cfg.service.api_port,
+            cfg,
+            lambda: app.state,
+            app.set_mode,
+            trigger_hal=app.trigger_hal,
+            events=events,
         )
     except (OSError, LookupError, ValueError) as e:
         print(f"ledroom run: {e}", file=sys.stderr)
