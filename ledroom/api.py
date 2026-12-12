@@ -9,6 +9,12 @@ Routes:
                         "leds": {"count", "path"}}  (for drawing the room)
     POST /api/mode     body {"mode": "<one of MODES>"} -> 200 {"mode": ...};
                        400 {"error": ...} for a bad body or unknown mode
+    POST /api/hal      (M13) only when make_server got trigger_hal: calls it,
+                       202 {"hal": true}; with no trigger_hal it is a 404
+    GET  /api/events   (M14) only when make_server got events: long-poll,
+                       ?after=ID (default events.last_id, so a new client does not
+                       replay old ones). events.wait(after, event_timeout_s):
+                       200 {"event": name, "id": n}, or 204 with no body on timeout
     anything else      404 {"error": "not found"}
 """
 
@@ -32,8 +38,15 @@ def make_server(
     cfg: Config,
     get_state: Callable[[], State],
     set_mode: Callable[[str], None],
+    *,
+    trigger_hal: Callable[[], None] | None = None,
+    events=None,
+    event_timeout_s: float = 30.0,
 ) -> ThreadingHTTPServer:
     """Build (not start) the server. port 0 picks a free port (tests use this).
+
+    trigger_hal (App.trigger_hal) and events (voice.EventLog, or anything with
+    last_id and wait(after_id, timeout_s)) switch on the two routes above.
 
     set_mode raises ValueError for an unknown mode; the handler turns that into 400.
     The caller runs serve_forever() in a thread and shutdown() to stop.
@@ -57,10 +70,14 @@ def make_server(
                 self._json(200, get_state().to_dict())
             elif path == "/api/config":
                 self._json(200, config_doc)
+            elif path == "/api/events" and events is not None:
+                raise NotImplementedError("M14: GET /api/events")
             else:
                 self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if urlsplit(self.path).path == "/api/hal" and trigger_hal is not None:
+                raise NotImplementedError("M13: POST /api/hal")
             if urlsplit(self.path).path != "/api/mode":
                 self._json(404, {"error": "not found"})
                 return

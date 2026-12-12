@@ -15,10 +15,22 @@ from pathlib import Path
 
 import numpy as np
 
-from . import doa, effects, features, leds, locate
+from . import doa, effects, features, leds, locate, pong
 from .config import Config
 
-MODES = ("music", "locate", "both", "markers", "off", "rainbow", "chase", "vu")
+MODES = (
+    "music",
+    "locate",
+    "both",
+    "markers",
+    "off",
+    "rainbow",
+    "chase",
+    "vu",
+    "hue",
+    "hal",
+    "pong",
+)
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
 _SPOT_COLOR = (255, 200, 120)
@@ -93,13 +105,56 @@ class App:
     render the current mode; apply brightness and leds.limit_current; send;
     publish and return a new State. Only a bearing whose sharpness is at least
     min_sharpness counts. set_mode raises ValueError for a mode not in MODES.
+
+    Extension D (frame seams; each hook is reached only when its feature is on,
+    so the earlier suites never reach a stub):
+    - hue (M12): in mode "hue", `_hue_inputs(block, t)` supplies render's
+      centroid_hz and t_since_onset.
+    - HAL (M13): `trigger_hal()` starts the gag; while a trigger is active step
+      calls `_hal_tick(t)` first, and passes the result to render as hal_t.
+    - voice (M14): when `voice` is a PhraseSpotter, step calls `_feed_voice(t)`.
+    - pong (M15): in mode "pong", step calls `_pong_tick(t, dt)` and passes the
+      PongState to render as pong_state.
+    clock is the clock trigger_hal reads (step's t comes from the caller and must
+    be on the same clock; run() uses time.monotonic, the default).
+    events: None or an EventLog (anything with publish(name)); trigger_hal
+    publishes "hal" to it. voice_array: the array whose channel 0 feeds `voice`
+    (the PS3 Eye, "eye"; the first array when no array has that name).
+    depth_factory: None or a callable returning an object with read() and
+    close() (kinect.DepthSource); called the first time mode "pong" runs.
     """
 
-    def __init__(self, cfg: Config, sources: dict, sender, min_sharpness: float = 0.15):
+    def __init__(
+        self,
+        cfg: Config,
+        sources: dict,
+        sender,
+        min_sharpness: float = 0.15,
+        *,
+        clock=time.monotonic,
+        events=None,
+        voice=None,
+        voice_array: str = "eye",
+        depth_factory=None,
+    ):
         self.cfg = cfg
         self.sources = sources
         self.sender = sender
         self.min_sharpness = min_sharpness
+        self._clock = clock
+        self.events = events
+        self.voice = voice
+        self._voice_array = voice_array
+        self._depth_factory = depth_factory
+        self._depth = None  # opened by M15 on first use
+        self._last_onset_t = -np.inf  # t of the latest onset, for hue's ripple
+        self._hal_start: float | None = None  # clock() at trigger; None = not active
+        self._hal_prev_mode = "music"
+        self._voice_last_t: float | None = None  # t of the last _feed_voice call
+        self._pong: pong.PongState | None = None
+        self._pong_prev_depth = None
+        self._swing_left = pong.SwingDetector()
+        self._swing_right = pong.SwingDetector()
         self._lock = threading.Lock()
         self._mode = "music"
         self.set_mode(cfg.service.mode)
@@ -144,6 +199,11 @@ class App:
         cfg = self.cfg
         dt = 1.0 / cfg.service.fps if self._last_t is None else max(t - self._last_t, 1e-6)
         self._last_t = t
+        # A HAL sequence that has run its course restores the earlier mode here,
+        # before the mode is read.
+        hal_t = None
+        if self._hal_start is not None:
+            hal_t = self._hal_tick(t)  # M13
         with self._lock:
             mode = self._mode
 
@@ -154,6 +214,15 @@ class App:
             features.band_levels(block, cfg.audio.rate, cfg.audio.band_edges_hz), dt
         )
         strength, fired = self._onsets.update(block, t)
+        if fired:
+            self._last_onset_t = t
+        extra: dict = {"hal_t": hal_t}
+        if mode == "hue":
+            extra.update(self._hue_inputs(block, t))  # M12
+        if mode == "pong":
+            extra["pong_state"] = self._pong_tick(t, dt)  # M15
+        if self.voice is not None:
+            self._feed_voice(t)  # M14
         floor_db = self._floor.update(features.rms_dbfs(block), dt)
         voice = features.is_voice(block, cfg.audio.rate, floor_db)
 
@@ -182,7 +251,7 @@ class App:
         est = self._tracker.update(fix, t)
         position = None if est is None else (float(est[0]), float(est[1]))
 
-        rgb = render(mode, t, levels, strength, position, self._led_xy)
+        rgb = render(mode, t, levels, strength, position, self._led_xy, **extra)
         scaled = np.round(rgb.astype(np.float64) * min(max(cfg.leds.brightness, 0.0), 1.0))
         frame = leds.limit_current(
             scaled.astype(np.uint8),
@@ -206,6 +275,66 @@ class App:
         with self._lock:
             self._state = state
         return state
+
+    # --- Extension D hooks. Private ones need no log row; trigger_hal and close are public. ---
+
+    def _hue_inputs(self, block: np.ndarray, t: float) -> dict:
+        """M12. render's hue keywords for this frame: {"centroid_hz":
+        features.spectral_centroid(block, cfg.audio.rate), "t_since_onset":
+        t - the time of the latest onset (large when there has been none)}."""
+        raise NotImplementedError("M12: App._hue_inputs")
+
+    def trigger_hal(self) -> None:
+        """M13. Start the HAL gag now. Safe from any thread (the API thread calls it).
+
+        Under the lock: if no sequence is active, remember the current mode as
+        the one to restore; set the start to self._clock(); set the mode to
+        "hal". A trigger while one is active restarts the timeline but keeps the
+        first remembered mode (never restore to "hal"). Then, if self.events is
+        not None, self.events.publish("hal") (outside the lock). Returns None.
+        """
+        raise NotImplementedError("M13: App.trigger_hal")
+
+    def _hal_tick(self, t: float) -> float | None:
+        """M13. Called by step only while a trigger is active. elapsed = t -
+        the start. If elapsed < effects.HAL_TOTAL_S return max(elapsed, 0.0).
+        Otherwise the sequence is over: restore the remembered mode (set_mode),
+        clear the start and return None, so that this very frame already renders
+        the restored mode."""
+        raise NotImplementedError("M13: App._hal_tick")
+
+    def _feed_voice(self, t: float) -> None:
+        """M14. Give the PhraseSpotter the audio that arrived since the previous
+        call (never the same sample twice, so Vosk hears a continuous stream).
+
+        src = sources[voice_array], or the first source when there is none of
+        that name. n = round((t - previous call's t) * cfg.audio.rate), clipped
+        to 0..cfg.audio.rate (one second) and 0 on the first call; take
+        src.latest(n)[:, 0] (nothing when n == 0), convert to int16
+        (clip(x, -1, 1) * 32767), and pass it to self.voice.feed. When that
+        returns True call self.trigger_hal(). An exception from feed is printed
+        to stderr once a second at most and swallowed (the strip stays alive).
+        """
+        raise NotImplementedError("M14: App._feed_voice")
+
+    def _pong_tick(self, t: float, dt: float) -> pong.PongState:
+        """M15. One game frame; returns the state for render. On the first call in
+        pong mode (self._pong is None) start pong.new_game(cfg.leds.count).
+
+        Swings: if self._depth is None and self._depth_factory is set, call it
+        once (OSError or RuntimeError: print to stderr once, set the factory to
+        None and play without swings). With a depth source: depth = read(); with
+        a previous frame, left/right energy = pong.swing_energy(prev, depth,
+        mask) over pong.zone_masks(depth.shape); swing = the matching
+        SwingDetector.update(energy). The first frame has no previous: no swing.
+        Then self._pong = pong.step(self._pong, dt, swing_left, swing_right,
+        cfg.leds.count) and return it.
+        """
+        raise NotImplementedError("M15: App._pong_tick")
+
+    def close(self) -> None:
+        """M15. Release the depth source if one was opened (close()), then forget it."""
+        raise NotImplementedError("M15: App.close")
 
     def run(self, stop: threading.Event) -> None:
         """Call step at cfg.service.fps until stop is set; never raises on a late frame."""
@@ -351,8 +480,35 @@ def _shutdown(streams, sender, server, server_thread, cfg: Config) -> None:
         sender.close()
 
 
-def render(mode: str, t: float, levels, onset_strength: float, position, led_xy) -> np.ndarray:
+def _unbuilt(n: int) -> np.ndarray:
+    """Black frame standing in for a mode whose milestone is not built yet, so
+    that every mode in MODES renders (the M6 suite loops over them). Each
+    milestone replaces its call with the real effect; none may be left."""
+    return np.zeros((n, 3), np.uint8)
+
+
+def render(
+    mode: str,
+    t: float,
+    levels,
+    onset_strength: float,
+    position,
+    led_xy,
+    *,
+    centroid_hz: float = 0.0,
+    t_since_onset: float = 1e9,
+    hal_t: float | None = None,
+    pong_state: pong.PongState | None = None,
+) -> np.ndarray:
     """The frame for one mode, before brightness and current cap.
+
+    The keyword-only arguments carry per-mode state that step owns; the
+    defaults make every mode renderable from the six positional ones.
+    hue (M12): effects.hue_wash(n, centroid_hz, mean of levels, t_since_onset).
+    hal (M13): hal_t is None -> effects.hal_eye(n, t); else effects.hal_frame(n,
+        hal_t), or black if that returns None.
+    pong (M15): pong.render_pong(pong_state or pong.new_game(n), n).
+    Until those milestones land these three modes render black (_unbuilt).
 
     music: effects.spectrum(levels) then effects.flash(onset_strength).
     locate: effects.spotlight on position (width 0.6 m, warm white on dim blue);
@@ -386,4 +542,10 @@ def render(mode: str, t: float, levels, onset_strength: float, position, led_xy)
     if mode == "vu":
         level = float(np.mean(levels)) if len(levels) else 0.0
         return effects.flash(effects.vu(n, level), onset_strength)
+    if mode == "hue":
+        return _unbuilt(n)  # M12
+    if mode == "hal":
+        return _unbuilt(n)  # M13
+    if mode == "pong":
+        return _unbuilt(n)  # M15
     raise ValueError(f"unknown mode {mode!r}")

@@ -98,3 +98,43 @@ First tryout. The owner runs the app on the Pi with the real strip, and does the
 ## Checkpoint C
 
 The owner hangs the strip, runs `chase` and `rainbow` (every LED, direction, no brownout at the power cap), then `ledroom calibrate` with the PS3 Eye, and checks the written PNG.
+
+# Extension D: hue, HAL, voice trigger, Pong
+
+Added 2026-12-12 from T1's plan (`docs/frames/D-plan.md`, in the main checkout). The frame put `App` seams in place so that M12, M13, M14 and M15 each edit only their own methods and files. The new modes `hue`, `hal` and `pong` render black until their milestone replaces the `_unbuilt` placeholder in `app.render`, so the M6 and M7 loops over `MODES` keep passing.
+
+## M12: Hue mode
+
+- **For:** a room sound changes the colour of the whole strip by its pitch, so the owner sees low voices red and high sounds violet.
+- **Files:** `ledroom/features.py` (`spectral_centroid`), `ledroom/effects.py` (`hue_wash`), `ledroom/app.py` (`App._hue_inputs`, the `hue` branch of `render`).
+- **Tests:** `tests/test_m12_hue.py`; M6, M7 and M10 suites run too (they loop over `MODES`).
+- **Notes:** the contract is the `hue_wash` docstring. `_hue_inputs(block, t)` returns `{"centroid_hz": ..., "t_since_onset": ...}`; `render("hue", ...)` uses the mean of `levels` as `level`.
+- **If-then:** if a test needs a colour, compare hue through `colorsys`, not exact RGB: brightness scaling rounds.
+
+## M13: HAL sequence
+
+- **For:** the owner (or a guest) triggers the 34.5 s HAL scene: dark, three red flashes, then a sweeping red eye, and the strip goes back to its mode.
+- **Files:** `ledroom/effects.py` (`red_eye`, `hal_eye`, `hal_frame`), `ledroom/app.py` (`App.trigger_hal`, `App._hal_tick`, the `hal` branch of `render`), `ledroom/api.py` (`POST /api/hal`).
+- **Tests:** `tests/test_m13_hal.py`; M6 and M7 suites run too.
+- **Notes:** the timeline constants `effects.HAL_*` are given and frozen. The PC audio is laid against them, so a change to `HAL_DARK_S` changes `pc/render_hal_audio.py` too (M14 tests the equality). `trigger_hal` publishes `"hal"` to `events` when one is wired (duck-typed: `publish(name)`).
+- **If-then:** if Vosk misses or is not installed, `POST /api/hal` (and the dashboard or `curl`) triggers HAL by hand; that path must work without M14. If the PC voice and the Pi lights drift, both start on the same event: do not add a second clock.
+
+## M14: Voice trigger
+
+- **For:** saying "Claude, disable lights" near the Kinect mics starts HAL on the strip and the voice track on the PC at once.
+- **Files:** `ledroom/voice.py` (`PhraseSpotter`, `EventLog`), `ledroom/api.py` (`GET /api/events`), `ledroom/app.py` (`App._feed_voice`), `pc/hal_voice.py`, `pc/render_hal_audio.py`.
+- **Tests:** `tests/test_m14_voice.py`; M7 and M13 suites run too.
+- **Notes:** needs the `voice` extra only at Checkpoint D; tests use a fake recognizer, so `vosk` is never imported. Whether `vosk-model-small-en-us-0.15` honours a phrase grammar is unverified (Vosk's grammar needs a dynamic-graph model): if the small model ignores it, match the phrase in the free-text result instead, which `PhraseSpotter` already does. The `pc/` stubs are NOT covered by the stub check (it scans `ledroom/` only).
+- **If-then:** before PASS, `grep -rn 'NotImplementedError("M14' pc/ ledroom/` must print nothing. If a test needs the real clock or network, use `EventLog(clock, sleep)` with fakes and `127.0.0.1` only. If the HAL line (about 3 s) is longer than the dark phase, raise `effects.HAL_DARK_S` and `FLASH_START_S` together and log a `subtask`.
+
+## M15: Kinect Pong
+
+- **For:** two people swing their arms in front of the Kinect and play Pong along the LED strip.
+- **Files:** `ledroom/pong.py`, `ledroom/kinect.py` (`DepthSource`), `ledroom/app.py` (`App._pong_tick`, `App.close`, the `pong` branch of `render`).
+- **Tests:** `tests/test_m15_pong.py`; M6 and M7 suites run too.
+- **Notes:** Pi route probed 2026-12-12 over `ssh user@smallpi` (Debian 13 trixie, aarch64, Python 3.13.5), nothing installed. apt has `libfreenect0.5t64`, `libfreenect-dev` and `libfreenect-bin`; it has no `python3-freenect`, and the PyPI `freenect` 0.1.0 is a third-party sdist wrapper. So `DepthSource` calls `libfreenect_sync` (`freenect_sync_get_depth`) through `ctypes`; `libfreenect-dev` ships the library and `libfreenect_sync.h`. The depth-format enum value (5, `FREENECT_DEPTH_MM`) is from memory: check it against the installed header. The kernel module `gspca_kinect` is loaded and must be blacklisted. Only `DepthSource` touches the Kinect; `App` takes a `depth_factory` and runs Pong with no swings when it raises `OSError`.
+- **If-then:** if libfreenect cannot be installed or built, fall back to a motion-from-camera swing (the PS3 Eye) behind the same `read() -> (480, 640) uint16` shape, and log a `subtask`. If a test needs a depth frame, build it with `np.full`; never open a device.
+
+## Checkpoint D
+
+The owner installs `libfreenect-dev` and the `voice` extra on the Pi, plays Pong with two swingers, says the phrase, and plays the PC track against the strip. Also checks `DepthSource`, the real Vosk recognizer and the `pc/` scripts by hand, and judges whether the 1.5 s dark phase is long enough for the spoken line.
