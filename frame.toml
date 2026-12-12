@@ -105,7 +105,7 @@ kind = "checkpoint"
 what = "Checkpoint A: did the frame hold up?"
 needs = ["M1", "M2", "M3", "M4"]
 tier = "T1"
-status = ""
+status = "done"
 
 # Everything after the first checkpoint needs "A" at least: the frame is
 # not known to be fillable before it.
