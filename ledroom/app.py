@@ -31,6 +31,7 @@ MODES = (
     "hal",
     "pong",
     "wave",
+    "bloom",
 )
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
@@ -180,6 +181,7 @@ class App:
         self._pong: pong.PongState | None = None
         self._pong_prev_depth = None
         self._wave: wave.WaveField | None = None  # created on first use in wave mode
+        self._bloom: wave.BloomField | None = None  # created on first use in bloom mode
         self._swing_left = pong.SwingDetector()
         self._swing_right = pong.SwingDetector()
         self._lock = threading.Lock()
@@ -268,8 +270,13 @@ class App:
         if mode == "wave":
             if self._wave is None:
                 self._wave = wave.WaveField(cfg.leds.count)
-            self._wave.step(dt, levels, bool(fired))
+            self._wave.step(dt, levels)
             extra["wave_field"] = self._wave
+        if mode == "bloom":
+            if self._bloom is None:
+                self._bloom = wave.BloomField(cfg.leds.count)
+            self._bloom.step(dt, levels)
+            extra["wave_field"] = self._bloom
         if self.voice is not None:
             self._feed_voice(t)  # M14
         voice = features.is_voice(block, cfg.audio.rate, floor_db)
@@ -302,7 +309,7 @@ class App:
         # Onset strength 0 here: the flash is its own layer, decaying over several frames.
         base = render(mode, t, levels, 0.0, position, self._led_xy, **extra)
         layers: list[tuple[np.ndarray, float]] = [(base, 1.0)]
-        if mode in ("music", "vu", "wave"):
+        if mode in ("music", "vu", "wave", "bloom"):
             env = _flash_envelope(self._flash_strength, self._last_onset_t, t)
             if env > 0.0:
                 layers.append((np.full_like(base, 255), env))
@@ -634,7 +641,7 @@ def render(
     t_since_onset: float = 1e9,
     hal_t: float | None = None,
     pong_state: pong.PongState | None = None,
-    wave_field: wave.WaveField | None = None,
+    wave_field: wave.WaveField | wave.BloomField | None = None,
 ) -> np.ndarray:
     """The frame for one mode, before brightness and current cap.
 
@@ -687,7 +694,7 @@ def render(
         return np.zeros((n, 3), np.uint8) if frame is None else frame
     if mode == "pong":
         return _unbuilt(n)  # M15
-    if mode == "wave":
-        # wave_field is stepped by App.step; None (render called bare) is black.
+    if mode in ("wave", "bloom"):
+        # wave_field (WaveField or BloomField) is stepped by App.step; None is black.
         return np.zeros((n, 3), np.uint8) if wave_field is None else wave_field.render()
     raise ValueError(f"unknown mode {mode!r}")
