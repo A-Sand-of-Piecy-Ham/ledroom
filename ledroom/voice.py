@@ -8,7 +8,11 @@ when no `recognizer` is passed. Tests pass a fake recognizer and never import vo
 
 from __future__ import annotations
 
+import json
+import re
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 
 import numpy as np
@@ -49,10 +53,47 @@ class PhraseSpotter:
         clock: Callable[[], float] = time.monotonic,
         refractory_s: float = REFRACTORY_S,
     ):
-        raise NotImplementedError("M14: PhraseSpotter.__init__")
+        self._phrase = " ".join(phrase.lower().split())
+        self._pattern = re.compile(r"(?<!\w)" + re.escape(self._phrase) + r"(?!\w)")
+        self._clock = clock
+        self._refractory_s = refractory_s
+        self._last_true: float | None = None
+        if recognizer is None:
+            # Imported here, never at module level: tests and imports run without vosk.
+            # KaldiRecognizer(model, rate, grammar_json) restricts decoding to the listed
+            # phrases (plus "[unk]"); it needs a model that supports a dynamic grammar.
+            # A model that ignores it still returns free text, which feed() matches too.
+            import vosk
+
+            recognizer = vosk.KaldiRecognizer(
+                vosk.Model(model_dir), rate, json.dumps([phrase, "[unk]"])
+            )
+        self._rec = recognizer
+
+    @staticmethod
+    def _text(raw: str, key: str) -> str:
+        try:
+            value = json.loads(raw).get(key, "")
+        except (ValueError, AttributeError):
+            return ""
+        return value if isinstance(value, str) else ""
 
     def feed(self, pcm_int16: np.ndarray) -> bool:
-        raise NotImplementedError("M14: PhraseSpotter.feed")
+        if len(pcm_int16) == 0:
+            return False
+        rec = self._rec
+        if rec.AcceptWaveform(np.ascontiguousarray(pcm_int16, dtype=np.int16).tobytes()):
+            text = self._text(rec.Result(), "text")
+        else:
+            text = self._text(rec.PartialResult(), "partial")
+        if not self._pattern.search(" ".join(text.lower().split())):
+            return False
+        rec.Reset()
+        now = self._clock()
+        if self._last_true is not None and now - self._last_true < self._refractory_s:
+            return False
+        self._last_true = now
+        return True
 
 
 class EventLog:
@@ -69,16 +110,32 @@ class EventLog:
         sleep: Callable[[float], None] = time.sleep,
         poll_s: float = 0.05,
     ):
-        raise NotImplementedError("M14: EventLog.__init__")
+        self._clock = clock
+        self._sleep = sleep
+        self._poll_s = poll_s
+        self._lock = threading.Lock()
+        self._events: deque[tuple[str, int]] = deque(maxlen=100)
+        self._last = 0
 
     @property
     def last_id(self) -> int:
         """Id of the newest event, 0 when there is none."""
-        raise NotImplementedError("M14: EventLog.last_id")
+        with self._lock:
+            return self._last
 
     def publish(self, name: str) -> int:
         """Append an event called `name` (for example "hal"); returns its id."""
-        raise NotImplementedError("M14: EventLog.publish")
+        with self._lock:
+            self._last += 1
+            self._events.append((name, self._last))
+            return self._last
+
+    def _first_after(self, after_id: int) -> tuple[str, int] | None:
+        with self._lock:
+            for name, eid in self._events:
+                if eid > after_id:
+                    return name, eid
+        return None
 
     def wait(self, after_id: int, timeout_s: float) -> tuple[str, int] | None:
         """The first event with id > after_id as (name, id), waiting up to timeout_s
@@ -86,4 +143,11 @@ class EventLog:
         Events are kept for the process's lifetime or the newest 100, whichever
         is shorter (an older id is answered with the oldest kept event).
         """
-        raise NotImplementedError("M14: EventLog.wait")
+        deadline = self._clock() + timeout_s
+        while True:
+            found = self._first_after(after_id)
+            if found is not None:
+                return found
+            if timeout_s <= 0 or self._clock() >= deadline:
+                return None
+            self._sleep(self._poll_s)

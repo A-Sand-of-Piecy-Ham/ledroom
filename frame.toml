@@ -246,7 +246,7 @@ effort = "medium"
 value = 2
 estimate = "80k, 30 calls"   # M7 (api) plus M9-sized pure code; pc/ stubs are not gated
 test = ["uv run pytest -q --tb=short tests/test_m14_voice.py tests/test_m13_hal.py tests/test_m7_api.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "M15"
