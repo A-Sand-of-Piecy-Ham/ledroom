@@ -29,3 +29,9 @@
 {"kind":"gap","milestone":"M8","where":"scripts/deploy-pi","silent_on":"whether config/room.toml goes to the Pi","chose":"never copied or deleted by the script (rsync excludes it); placed on the Pi once by hand from config/room.example.toml"}
 {"kind":"gap","milestone":"M8","where":"scripts/deploy-pi","silent_on":"sudo on the Pi for the unit install and systemctl","chose":"ssh -t so sudo can prompt; unit installed to /etc/systemd/system"}
 {"kind":"deviation","milestone":"M8","what":"RestartSec=5 in deploy/ledroom.service","why":"tuning constant: pause before restarting a failed app, so a crash loop does not spin"}
+{"kind":"gap","milestone":"M10","where":"ledroom/effects.py chase","silent_on":"tail longer than the strip (length > count), so tail LEDs wrap onto the same index","chose":"the tail is written from its far end toward the head, so the head LED keeps full colour"}
+{"kind":"gap","milestone":"M10","where":"ledroom/effects.py vu","silent_on":"count 0 (no LEDs)","chose":"returns an empty (0, 3) array"}
+{"kind":"gap","milestone":"M10","where":"ledroom/app.py render (vu)","silent_on":"levels empty (no bands)","chose":"mean level taken as 0"}
+{"kind":"gap","milestone":"M10","where":"ledroom/effects.py rainbow","silent_on":"hue below 0 after the time shift","chose":"hue wrapped with mod 1 into [0, 1)"}
+{"kind":"gap","milestone":"M10","where":"ledroom/effects.py rainbow","silent_on":"float jitter moves a channel across a .5 rounding tie, so the same hue reached by two time shifts gave bytes one apart","chose":"hue rounded to 1e-9 turn before hsv_to_rgb"}
+{"kind":"friction","milestone":"M10","what":"a worktree's .venv symlink shows as untracked: .venv is not in .gitignore, so git add -A would stage the link (AGENTS step 4 says leave it untracked)"}

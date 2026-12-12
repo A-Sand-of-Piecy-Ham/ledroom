@@ -377,6 +377,11 @@ def render(mode: str, t: float, levels, onset_strength: float, position, led_xy)
         return effects.markers(n)
     if mode == "off":
         return np.zeros((n, 3), np.uint8)
-    if mode in ("rainbow", "chase", "vu"):
-        raise NotImplementedError("M10: render test modes")
+    if mode == "rainbow":
+        return effects.rainbow(n, t)
+    if mode == "chase":
+        return effects.chase(n, t)
+    if mode == "vu":
+        level = float(np.mean(levels)) if len(levels) else 0.0
+        return effects.flash(effects.vu(n, level), onset_strength)
     raise ValueError(f"unknown mode {mode!r}")
