@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.."
 rsync -az --delete \
   --exclude .git --exclude .venv --exclude .claude --exclude __pycache__ \
   --exclude data --exclude models --exclude config/room.toml \
+  --exclude sounds/hal.wav --exclude 'config/led_map.*' \
   ./ "$HOST:$REMOTE_DIR/"
 
 ssh -t "$HOST" "set -e; cd $REMOTE_DIR; \
