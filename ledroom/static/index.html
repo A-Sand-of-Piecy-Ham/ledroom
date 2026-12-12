@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ledroom</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 0; padding: 12px; background: #111; color: #eee; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  #modes button { margin: 2px; padding: 10px 14px; font-size: 1em; border-radius: 6px;
+                  border: 1px solid #555; background: #222; color: #eee; }
+  #modes button.on { background: #2a6df4; border-color: #2a6df4; }
+  #room { width: 100%; max-width: 520px; background: #1b1b1b; border-radius: 6px; display: block; }
+  #levels { display: flex; align-items: flex-end; gap: 4px; height: 80px; max-width: 520px; }
+  #levels div { flex: 1; background: #2a6df4; min-height: 2px; }
+  table { border-collapse: collapse; margin-top: 8px; }
+  td, th { padding: 2px 10px 2px 0; text-align: left; }
+  #err { color: #f66; min-height: 1em; }
+</style>
+</head>
+<body>
+<h1>ledroom</h1>
+<div id="modes"></div>
+<p id="err"></p>
+<svg id="room" viewBox="0 0 10 10" aria-label="room plan">
+  <g id="scene" transform="scale(1,-1)"></g>
+</svg>
+<div id="levels" aria-label="band levels"></div>
+<table>
+  <tr><td>mode</td><td id="mode">-</td></tr>
+  <tr><td>fps</td><td id="fps">-</td></tr>
+  <tr><td>onset / voice</td><td id="flags">-</td></tr>
+  <tr><td>position (m)</td><td id="pos">-</td></tr>
+</table>
+<table id="bearings"></table>
+
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const $ = (id) => document.getElementById(id);
+const el = (name, attrs) => {
+  const e = document.createElementNS(NS, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+};
+let cfg = null;
+
+async function loadConfig() {
+  cfg = await (await fetch("/api/config", { cache: "no-store" })).json();
+  for (const m of cfg.modes) {
+    const b = document.createElement("button");
+    b.textContent = m;
+    b.dataset.mode = m;
+    b.onclick = () => setMode(m);
+    $("modes").appendChild(b);
+  }
+  const pts = cfg.leds.path.concat(cfg.arrays.map((a) => a.position));
+  const pad = 1.0;
+  const x0 = Math.min(...pts.map((p) => p[0])) - pad;
+  const x1 = Math.max(...pts.map((p) => p[0])) + pad;
+  const y0 = Math.min(...pts.map((p) => p[1])) - pad;
+  const y1 = Math.max(...pts.map((p) => p[1])) + pad;
+  // The scene is flipped so that room y points up; the viewBox is flipped to match.
+  $("room").setAttribute("viewBox", `${x0} ${-y1} ${x1 - x0} ${y1 - y0}`);
+  const g = $("scene");
+  g.appendChild(el("polyline", {
+    points: cfg.leds.path.map((p) => p.join(",")).join(" "),
+    fill: "none", stroke: "#f5d06f", "stroke-width": 0.08,
+  }));
+  for (const a of cfg.arrays) {
+    const [x, y] = a.position;
+    const r = (a.facing_deg * Math.PI) / 180;
+    g.appendChild(el("line", {
+      x1: x, y1: y, x2: x + 0.6 * Math.cos(r), y2: y + 0.6 * Math.sin(r),
+      stroke: "#6f9", "stroke-width": 0.06,
+    }));
+    g.appendChild(el("circle", { cx: x, cy: y, r: 0.15, fill: "#6f9" }));
+  }
+  g.appendChild(el("g", { id: "rays" }));
+  g.appendChild(el("circle", { id: "pos", r: 0.2, fill: "#f66", visibility: "hidden" }));
+}
+
+async function setMode(mode) {
+  const res = await fetch("/api/mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+  if (!res.ok) $("err").textContent = (await res.json()).error;
+  poll();
+}
+
+function update(s) {
+  for (const b of document.querySelectorAll("#modes button")) {
+    b.classList.toggle("on", b.dataset.mode === s.mode);
+  }
+  $("mode").textContent = s.mode;
+  $("fps").textContent = s.fps.toFixed(1);
+  $("flags").textContent = `${s.onset} / ${s.voice}`;
+  $("pos").textContent = s.position ? s.position.map((v) => v.toFixed(2)).join(", ") : "none";
+
+  const levels = $("levels");
+  levels.replaceChildren(...s.levels.map((v) => {
+    const d = document.createElement("div");
+    d.style.height = `${Math.round(v * 100)}%`;
+    return d;
+  }));
+
+  const table = $("bearings");
+  table.replaceChildren();
+  for (const a of cfg.arrays) {
+    const b = s.bearings[a.name];
+    const sh = s.sharpness[a.name];
+    const tr = document.createElement("tr");
+    for (const text of [a.name, b == null ? "none" : `${b.toFixed(1)}°`, sh == null ? "-" : sh.toFixed(2)]) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+
+  const rays = $("rays");
+  rays.replaceChildren();
+  for (const a of cfg.arrays) {
+    const b = s.bearings[a.name];
+    if (b == null) continue;
+    const [x, y] = a.position;
+    const r = (b * Math.PI) / 180;
+    rays.appendChild(el("line", {
+      x1: x, y1: y, x2: x + 8 * Math.cos(r), y2: y + 8 * Math.sin(r),
+      stroke: "#fa3", "stroke-width": 0.05, "stroke-dasharray": "0.3 0.2",
+      opacity: Math.max(0.2, s.sharpness[a.name] ?? 0),
+    }));
+  }
+  const dot = $("pos");
+  if (s.position) {
+    dot.setAttribute("cx", s.position[0]);
+    dot.setAttribute("cy", s.position[1]);
+    dot.setAttribute("visibility", "visible");
+  } else {
+    dot.setAttribute("visibility", "hidden");
+  }
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch("/api/status", { cache: "no-store" })).json();
+    $("err").textContent = "";
+    update(s);
+  } catch (e) {
+    $("err").textContent = `no connection: ${e}`;
+  }
+}
+
+loadConfig()
+  .then(() => { poll(); setInterval(poll, 250); })
+  .catch((e) => { $("err").textContent = `config: ${e}`; });
+</script>
+</body>
+</html>
