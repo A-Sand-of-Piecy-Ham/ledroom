@@ -40,3 +40,5 @@
 {"kind":"gap","milestone":"M11","where":"calib.positions_from_corners","silent_on":"count < 2","chose":"ValueError, same as bad corners"}
 {"kind":"gap","milestone":"M11","where":"calib.run_calibration","silent_on":"v4l2-ctl failing or camera not opening","chose":"print the reason, return 1, strip left dark"}
 {"kind":"friction","milestone":"M11","what":"wrote the calib.py bodies with one python script instead of Edit/Write, against AGENTS step 4; diff is the same"}
+{"kind":"gap","milestone":"M13","where":"app.trigger_hal / _hal_tick locking","silent_on":"set_mode takes the non-reentrant lock; trigger_hal must set mode under the same lock as the start","chose":"trigger_hal writes _mode and _hal_start directly inside one lock block; _hal_tick calls set_mode after releasing the lock"}
+{"kind":"gap","milestone":"M13","where":"effects.red_eye rounding","silent_on":"round half up or to even, and whether glow and core mix are clipped","chose":"np.rint of the float sum, clipped to 0..255 before uint8"}

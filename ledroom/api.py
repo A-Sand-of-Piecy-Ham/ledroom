@@ -77,7 +77,9 @@ def make_server(
 
         def do_POST(self) -> None:
             if urlsplit(self.path).path == "/api/hal" and trigger_hal is not None:
-                raise NotImplementedError("M13: POST /api/hal")
+                trigger_hal()
+                self._json(202, {"hal": True})
+                return
             if urlsplit(self.path).path != "/api/mode":
                 self._json(404, {"error": "not found"})
                 return
