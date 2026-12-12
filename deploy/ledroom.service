@@ -1,0 +1,16 @@
+[Unit]
+Description=ledroom: audio-reactive room LEDs and microphone-array localization
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=user
+SupplementaryGroups=audio
+WorkingDirectory=/home/user/ledroom
+ExecStart=/home/user/ledroom/.venv/bin/ledroom run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

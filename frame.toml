@@ -156,7 +156,7 @@ effort = "medium"
 value = 7
 estimate = "50k, 25 calls"
 test = ["uv run pytest -q --tb=short tests/test_m8_deploy.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "B"
