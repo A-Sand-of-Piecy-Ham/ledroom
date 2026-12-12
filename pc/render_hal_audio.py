@@ -199,11 +199,12 @@ def main(argv: list[str] | None = None) -> int:
     step fails."""
     parser = argparse.ArgumentParser(description="Render hal.wav.")
     parser.add_argument("--out", default=str(Path(__file__).resolve().with_name("hal.wav")))
+    parser.add_argument("--text", default=LINE, help="spoken line (default: the HAL line)")
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory() as tmp:
         speech = str(Path(tmp) / "line.wav")
         try:
-            synthesize_speech(LINE, speech)
+            synthesize_speech(args.text, speech)
             voice, rate = read_wav(speech)
         except (OSError, ValueError) as e:
             print(f"speech step failed: {e}", file=sys.stderr)

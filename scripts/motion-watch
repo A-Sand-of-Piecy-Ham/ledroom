@@ -14,6 +14,8 @@ Run on the Pi: .venv/bin/python scripts/motion-watch [--device 8]
 
 import argparse
 import json
+import os
+import subprocess
 import time
 import urllib.request
 
@@ -25,6 +27,24 @@ SCARE_AFTER_S = 20 * 60
 SCARE_DELAY_S = 3.0
 DIFF_LEVEL = 25  # grey-level change that counts a pixel as moved
 MOVED_FRACTION = 0.01  # share of moved pixels that counts as motion
+# Pi playback: only the two HDMI cards exist (aplay -l, 2026-12-12; no 3.5 mm or
+# USB sink), so plughw converts rate/channels for whatever the sink accepts.
+# Change it when a speaker is wired to another card.
+AUDIO_DEVICE = "plughw:CARD=vc4hdmi0,DEV=0"
+SCARE_WAV = os.path.expanduser("~/ledroom/sounds/scare.wav")
+
+
+def play_scare():
+    """Start the voice line without waiting; a missing file or aplay never stops the watcher."""
+    try:
+        subprocess.Popen(
+            ["aplay", "-q", "-D", AUDIO_DEVICE, SCARE_WAV],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as e:
+        print(f"scare audio failed: {e}", flush=True)
 
 
 def post(path, body=None):
@@ -67,6 +87,7 @@ def main():
                     # set the wake mode first: trigger_hal restores whatever is on
                     post("/api/mode", {"mode": wake_mode})
                     if slept >= SCARE_AFTER_S:
+                        play_scare()
                         post("/api/hal")
                     print(f"wake after {slept:.0f}s", flush=True)
             elif asleep_since is None and now - last_motion > SLEEP_AFTER_S:
