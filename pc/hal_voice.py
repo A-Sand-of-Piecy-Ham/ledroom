@@ -10,9 +10,13 @@ fetch_event and listen with fakes; play_wav and main need Windows. Stubs for M14
 
 from __future__ import annotations
 
+import argparse
+import json
+import sys
 import time
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 
 DEFAULT_URL = "http://smallpi:8437"  # the Pi on Tailscale (MagicDNS name)
 POLL_TIMEOUT_S = 35.0  # a little over the Pi's 30 s long-poll
@@ -31,7 +35,14 @@ def fetch_event(
     .status and .read(). 200: parse the JSON body {"event": name, "id": n} and
     return (name, n). 204: None. Network errors (OSError) are not caught here.
     """
-    raise NotImplementedError("M14: fetch_event")
+    url = base_url.rstrip("/") + "/api/events"
+    if after is not None:
+        url += f"?after={after}"
+    with opener(url, timeout=timeout_s) as resp:
+        if resp.status != 200:
+            return None
+        doc = json.loads(resp.read())
+    return str(doc["event"]), int(doc["id"])
 
 
 def listen(
@@ -45,13 +56,29 @@ def listen(
     unchanged). None: poll again. Otherwise after = the event's id, and if its
     name is "hal", play(). Returns how many times play() was called.
     """
-    raise NotImplementedError("M14: listen")
+    after: int | None = None
+    played = 0
+    while not stop():
+        try:
+            ev = poll(after)
+        except OSError:
+            sleep(RETRY_S)
+            continue
+        if ev is None:
+            continue
+        name, after = ev
+        if name == "hal":
+            play()
+            played += 1
+    return played
 
 
 def play_wav(path: str) -> None:
     """Play a WAV file without blocking: winsound.PlaySound(path, SND_FILENAME |
     SND_ASYNC), imported inside (Windows only)."""
-    raise NotImplementedError("M14: play_wav")
+    import winsound  # Windows only
+
+    winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,7 +86,22 @@ def main(argv: list[str] | None = None) -> int:
     file). Poll with fetch_event, play with play_wav, run until Ctrl-C (return
     0). A missing WAV file prints a hint to run render_hal_audio.py and returns 2.
     """
-    raise NotImplementedError("M14: main")
+    parser = argparse.ArgumentParser(description="Play HAL's voice when the Pi says so.")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--wav", default=str(Path(__file__).resolve().with_name("hal.wav")))
+    args = parser.parse_args(argv)
+    if not Path(args.wav).is_file():
+        print(f"{args.wav} not found: run render_hal_audio.py first", file=sys.stderr)
+        return 2
+    print(f"listening to {args.url}, playing {args.wav}; Ctrl-C to stop")
+    try:
+        listen(
+            lambda after: fetch_event(args.url, after),
+            lambda: play_wav(args.wav),
+        )
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 if __name__ == "__main__":

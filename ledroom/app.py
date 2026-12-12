@@ -331,7 +331,24 @@ class App:
         returns True call self.trigger_hal(). An exception from feed is printed
         to stderr once a second at most and swallowed (the strip stays alive).
         """
-        raise NotImplementedError("M14: App._feed_voice")
+        prev, self._voice_last_t = self._voice_last_t, t
+        rate = self.cfg.audio.rate
+        n = 0 if prev is None else min(max(round((t - prev) * rate), 0), rate)
+        if n == 0:
+            return
+        src = self.sources.get(self._voice_array) or next(iter(self.sources.values()))
+        try:
+            x = np.asarray(src.latest(n))[:, 0]
+            pcm = np.rint(np.clip(x, -1.0, 1.0) * 32767).astype(np.int16)
+            fired = bool(self.voice.feed(pcm))
+        except Exception:  # the strip must stay alive whatever the recognizer does
+            last = getattr(self, "_voice_err_t", None)
+            if last is None or t - last >= 1.0:
+                self._voice_err_t = t
+                traceback.print_exc(file=sys.stderr)
+            return
+        if fired:
+            self.trigger_hal()
 
     def _pong_tick(self, t: float, dt: float) -> pong.PongState:
         """M15. One game frame; returns the state for render. On the first call in

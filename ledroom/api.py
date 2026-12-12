@@ -24,7 +24,7 @@ import json
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .app import MODES, State
 from .config import Config
@@ -71,7 +71,15 @@ def make_server(
             elif path == "/api/config":
                 self._json(200, config_doc)
             elif path == "/api/events" and events is not None:
-                raise NotImplementedError("M14: GET /api/events")
+                try:
+                    after = int(parse_qs(urlsplit(self.path).query)["after"][0])
+                except (KeyError, IndexError, ValueError):
+                    after = events.last_id  # a new client does not replay old events
+                found = events.wait(after, event_timeout_s)
+                if found is None:
+                    self._send(204, "application/json", b"")
+                else:
+                    self._json(200, {"event": found[0], "id": found[1]})
             else:
                 self._json(404, {"error": "not found"})
 
