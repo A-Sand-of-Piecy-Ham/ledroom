@@ -378,3 +378,27 @@ def test_wav_round_trip(ra, tmp_path):
     y, rate = ra.read_wav(p)
     assert rate == 8000 and len(y) == 6
     assert y == pytest.approx([0.0, 0.5, -0.5, 1.0, -1.0, 1.0], abs=1e-4)
+
+
+# --- run wiring ------------------------------------------------------------------------
+def test_build_voice_absent_model_dir_runs_without_voice(tmp_path):
+    from ledroom.app import _build_voice
+
+    cfg = tmp_path / "room.toml"
+    cfg.write_text(f'[voice]\nmodel_dir = "{tmp_path / "nope"}"\narray = "kinect"\n')
+    msgs: list[str] = []
+    assert _build_voice(str(cfg), 16000, log=msgs.append) is None
+    assert msgs and "voice off" in msgs[0]
+
+
+def test_build_voice_vosk_missing_is_a_warning(tmp_path, monkeypatch):
+    from ledroom.app import _build_voice, _voice_settings
+
+    (tmp_path / "model").mkdir()
+    cfg = tmp_path / "room.toml"
+    cfg.write_text(f'[voice]\nmodel_dir = "{tmp_path / "model"}"\narray = "kinect"\n')
+    monkeypatch.setitem(sys.modules, "vosk", None)
+    msgs: list[str] = []
+    assert _build_voice(str(cfg), 16000, log=msgs.append) is None
+    assert "voice off" in msgs[0]
+    assert _voice_settings(str(cfg))[1] == "kinect"

@@ -17,12 +17,15 @@ cd "$(dirname "$0")/.."
 
 rsync -az --delete \
   --exclude .git --exclude .venv --exclude .claude --exclude __pycache__ \
-  --exclude data --exclude config/room.toml \
+  --exclude data --exclude models --exclude config/room.toml \
   ./ "$HOST:$REMOTE_DIR/"
 
 ssh -t "$HOST" "set -e; cd $REMOTE_DIR; \
   [ -x .venv/bin/ledroom ] || python3 -m venv .venv; \
-  .venv/bin/pip install -q --upgrade '.[capture]'; \
+  .venv/bin/pip install -q --upgrade '.[capture]' vosk; \
+  M=vosk-model-small-en-us-0.15; mkdir -p models; \
+  [ -d models/\$M ] || { wget -q -O models/\$M.zip https://alphacephei.com/vosk/models/\$M.zip \
+    && unzip -q models/\$M.zip -d models && rm models/\$M.zip; }; \
   sudo install -m 644 deploy/ledroom.service /etc/systemd/system/ledroom.service; \
   sudo systemctl daemon-reload; \
   sudo systemctl enable ledroom.service; \
