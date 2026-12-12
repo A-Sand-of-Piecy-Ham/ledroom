@@ -1,0 +1,179 @@
+# The milestones, what each one needs, and how each is checked. Read by
+# scripts/check. What each milestone asks for is in docs/MILESTONES.md.
+#
+# needs   the ids that must be done (and merged into the default branch)
+#         before this one can start. Milestones whose needs are all done can
+#         be worked at the same time, so write what a milestone really uses,
+#         not what happens to sit above it. Name only the direct ones. Left
+#         out, it means the entry above.
+# tier    who does it: T1 reviewer, T2 implementer, T3 small implementer.
+#         Which model each tier is today is not recorded here; your session's
+#         instructions say which tier you are. If they do not, ask the user.
+# effort  the reasoning effort to start from. A suggestion; the user sets it.
+# value   the owner's rank among milestones that may run at once, 1 most
+#         wanted. scripts/check lists ready milestones in this order, and
+#         the orchestrator hands them out in it. Left out, it sorts last.
+# estimate  claws and calls expected, from the earlier frame this one is
+#         like ("60k, 30 calls"). The checkpoint compares it with what
+#         session-cost --agents measured. Not read by scripts/check.
+# status  "" not started, "done", or "held" (finished except for a disputed
+#         test; what needs it may still start). Implementers set their own
+#         milestone's; nothing else here. The reviewer may also set "owner":
+#         the agents' part is finished and the rest is the owner's (an
+#         audit, a decision). What needs it may start, and its test command
+#         may fail without failing a later milestone's check.
+# first_tryout  on one checkpoint: the first point where it runs without
+#         crashing and someone other than the builder can try it. Not the
+#         finished version.
+
+[check]
+log = "docs/log.jsonl"
+# The owner never commits to the default branch; the frame lives on this one.
+main_branch = "frame/ledroom"
+lint = "uv run ruff check -q ."
+format = "uv run ruff format --check -q ."
+format_fix = "Not formatted. Run: uv run ruff format ."
+# {tag} is the milestone's stub_tag, else its id. The trailing [^0-9] keeps M1
+# from matching M10 (ids stay M1..M9; never M6b).
+stub = 'NotImplementedError\("{tag}[^0-9]'
+stub_paths = ["ledroom"]
+stub_glob = "*.py"
+# Confirmed against real `pytest -q --tb=short` output (pytest 9, 2026-12-11):
+# failures print `FAILED tests/test_x.py::test_name - ...`; a clean run ends
+# `45 passed in 0.25s` (with warnings: `45 passed, 1 warning in ...`, which is
+# why \b and not $). A run with failures ends `3 failed, 42 passed in ...`,
+# which `passed` does not count; scripts/check only reads it on a clean run.
+failed_test = '^FAILED \S+::(\S+)'
+passed = '^(\d+) passed\b'
+detail = '^E  |^ERROR'
+
+[[milestone]]
+id = "M0"
+what = "The frame"
+needs = []
+tier = "T1"
+test = ["uv run pytest -q --tb=short tests/test_m0_frame.py"]
+status = "done"
+
+[[milestone]]
+id = "M1"
+what = "LED strip: hsv, positions, current cap, spectrum, spotlight, breathe, flash"
+needs = ["M0"]
+tier = "T3"
+effort = "medium"
+value = 3
+estimate = "60k, 30 calls"
+test = ["uv run pytest -q --tb=short tests/test_m1_strip.py"]
+status = ""
+
+[[milestone]]
+id = "M2"
+what = "Audio capture: sample conversion, ring buffer, device lookup, WAV, ArrayStream"
+needs = ["M0"]
+tier = "T2"
+effort = "medium"
+value = 1
+estimate = "100k, 45 calls"
+test = ["uv run pytest -q --tb=short tests/test_m2_capture.py"]
+status = ""
+
+[[milestone]]
+id = "M3"
+what = "Audio features: rms, bands, AGC, onsets, noise floor, voice detection"
+needs = ["M0"]
+tier = "T3"
+effort = "medium"
+value = 4
+estimate = "70k, 35 calls"
+test = ["uv run pytest -q --tb=short tests/test_m3_features.py"]
+status = ""
+
+[[milestone]]
+id = "M4"
+what = "Direction of arrival: SRP-PHAT over one array"
+needs = ["M0"]
+tier = "T2"
+effort = "high"
+value = 2
+estimate = "100k, 45 calls"
+test = ["uv run pytest -q --tb=short tests/test_m4_doa.py"]
+status = ""
+
+[[milestone]]
+id = "A"
+kind = "checkpoint"
+what = "Checkpoint A: did the frame hold up?"
+needs = ["M1", "M2", "M3", "M4"]
+tier = "T1"
+status = ""
+
+# Everything after the first checkpoint needs "A" at least: the frame is
+# not known to be fillable before it.
+
+[[milestone]]
+id = "M5"
+what = "Locate: bearings to a room position, tracker"
+needs = ["A"]
+tier = "T3"
+effort = "medium"
+value = 5
+estimate = "60k, 30 calls"
+test = ["uv run pytest -q --tb=short tests/test_m5_locate.py"]
+status = ""
+
+[[milestone]]
+id = "M6"
+what = "App: FileSource, App.step, render, run_doa_monitor, run_service"
+needs = ["M5"]
+tier = "T2"
+effort = "medium"
+value = 1
+estimate = "150k, 60 calls"
+# run_doa_monitor and run_service touch hardware; they are checked by hand at
+# Checkpoint B. Their stubs are still part of this milestone's stub gate.
+test = ["uv run pytest -q --tb=short tests/test_m6_app.py"]
+status = ""
+
+[[milestone]]
+id = "M7"
+what = "HTTP API and dashboard page"
+needs = ["A"]
+tier = "T3"
+effort = "medium"
+value = 6
+estimate = "80k, 40 calls"
+test = ["uv run pytest -q --tb=short tests/test_m7_api.py"]
+status = ""
+
+# M8 has no stubs of its own (it writes deploy files and a README section), so
+# stub_tag is left out; the stub gate then looks for "M8" and finds none.
+[[milestone]]
+id = "M8"
+what = "Pi deployment: systemd unit, deploy script, README Deploy section"
+needs = ["M6"]
+tier = "T3"
+effort = "medium"
+value = 7
+estimate = "50k, 25 calls"
+test = ["uv run pytest -q --tb=short tests/test_m8_deploy.py"]
+status = ""
+
+[[milestone]]
+id = "B"
+kind = "checkpoint"
+what = "Checkpoint B: the owner runs it on the Pi with the real strip; clap calibration of bearing sign and channel order"
+needs = ["M6", "M7", "M8"]
+tier = "T1"
+first_tryout = true
+status = ""
+
+[[milestone]]
+id = "M9"
+what = "CS 441 classifier: log-mel features, softmax regression, CLI"
+needs = ["M0"]
+tier = "T2"
+effort = "medium"
+value = 9
+estimate = "100k, 45 calls"
+test = ["uv run pytest -q --tb=short tests/test_m9_classify.py"]
+status = ""

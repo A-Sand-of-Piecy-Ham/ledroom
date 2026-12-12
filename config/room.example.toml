@@ -1,0 +1,46 @@
+# Copy to config/room.toml (git-ignored) and edit. Metres, degrees, Hz.
+# Room frame: 2-D floor plan, angles counter-clockwise from +x.
+
+[leds]
+host = "wled.local"   # the WLED controller's name or IP
+port = 4048
+count = 300
+# Polyline the strip is laid along; LED 0 at the first point. Here: along the
+# bottom wall (y = 0, 5 m) then up the right wall (x = 5, 4 m). Edit to match
+# the real strip; the points are in metres in the room frame.
+path = [[0.0, 0.0], [5.0, 0.0], [5.0, 4.0]]
+max_current_a = 7.0
+brightness = 1.0
+
+# Device names are case-insensitive substrings of the PortAudio input name; the
+# ALSA card number changes between boots, so never put it here. Verified on the
+# Pi 2026-12-11.
+
+# Kinect v1: 4 ch, int32 native, about 20 dB quieter than the Eye. mic_x is
+# unverified: confirm by clap calibration at Checkpoint B.
+[[array]]
+name = "kinect"
+device = "Kinect USB Audio"
+dtype = "int32"
+mic_x = [-0.113, 0.036, 0.076, 0.113]
+position = [0.0, 2.0]    # on the left wall (x = 0)
+facing_deg = 0.0         # hears toward +x
+gain_db = 20.0
+
+# PS3 Eye: 4 ch, int16 native, 6 cm aperture.
+[[array]]
+name = "eye"
+device = "USB Camera-B4.09.24.1"
+dtype = "int16"
+mic_x = [-0.03, -0.01, 0.01, 0.03]
+position = [2.5, 0.0]    # on the bottom wall (y = 0)
+facing_deg = 90.0        # hears toward +y
+gain_db = 0.0
+
+[audio]
+rate = 16000
+
+[service]
+fps = 40.0
+api_port = 8437
+mode = "music"
