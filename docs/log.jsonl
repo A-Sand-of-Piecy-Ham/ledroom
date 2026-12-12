@@ -9,3 +9,7 @@
 {"kind":"gap","milestone":"M3","where":"ledroom/features.py OnsetDetector.update","silent_on":"strength when the median flux is zero","chose":"strength 1.0 when the threshold is 0 and flux is above min_flux"}
 {"kind":"gap","milestone":"M3","where":"ledroom/features.py band_levels, is_voice","silent_on":"window shape and band edge inclusion","chose":"np.hanning window for both; is_voice counts 300 to 3400 Hz inclusive"}
 {"kind":"gap","milestone":"M4","where":"doa.estimate_bearing","silent_on":"n_bins <= 0 (band outside spectrum) or a silent window (all-zero frames)","chose":"empty band: ValueError; all-zero frames give flat zero map, so theta -90 (argmax of zeros), sharpness 0, power 0"}
+{"kind":"gap","milestone":"M5","where":"ledroom/locate.py intersect","silent_on":"rays all parallel with min_angle_deg=0, so the normal equations are singular","chose":"returns None when the determinant of the normal matrix is about 0"}
+{"kind":"gap","milestone":"M5","where":"ledroom/locate.py intersect","silent_on":"positions and bearings_deg of different lengths","chose":"ValueError"}
+{"kind":"gap","milestone":"M5","where":"ledroom/locate.py intersect","silent_on":"point exactly at an array centre (zero offset)","chose":"accepted; only a strictly negative dot product rejects"}
+{"kind":"gap","milestone":"M5","where":"ledroom/locate.py Tracker.update","silent_on":"a fix arriving more than hold_s after the last fix, with no None call in between","chose":"the fix starts afresh, as after a drop"}
