@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import doa, effects, features, leds, locate, pong
+from . import doa, effects, features, leds, locate, pong, wave
 from .config import Config
 
 MODES = (
@@ -30,6 +30,7 @@ MODES = (
     "hue",
     "hal",
     "pong",
+    "wave",
 )
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
@@ -40,15 +41,15 @@ _IDLE_COLOR = (20, 40, 120)
 _BOTH_SPECTRUM_SCALE = 0.3
 
 
-_FLASH_TAU_S = 0.12  # decay time constant of the onset flash envelope
-_FLASH_MIN = 0.004  # envelope below this is invisible at 8 bits; skip the layer
+_FLASH_DURATION_S = 0.05  # a blink: about two frames at 40 fps
 
 
 def _flash_envelope(strength: float, t_onset: float, t: float) -> float:
-    """Onset flash alpha at time t: strength of the last onset * exp(-(t - t_onset) / tau)."""
-    if t < t_onset:
+    """Onset blink alpha at time t: clip(strength, 0, 1) for an onset younger than
+    _FLASH_DURATION_S, else 0 (a hard blink, no decay)."""
+    if t < t_onset or t - t_onset >= _FLASH_DURATION_S:
         return 0.0
-    return min(max(float(strength), 0.0), 1.0) * float(np.exp(-(t - t_onset) / _FLASH_TAU_S))
+    return min(max(float(strength), 0.0), 1.0)
 
 
 def _composite(layers: list[tuple[np.ndarray, float]]) -> np.ndarray:
@@ -178,6 +179,7 @@ class App:
         self._voice_last_t: float | None = None  # t of the last _feed_voice call
         self._pong: pong.PongState | None = None
         self._pong_prev_depth = None
+        self._wave: wave.WaveField | None = None  # created on first use in wave mode
         self._swing_left = pong.SwingDetector()
         self._swing_right = pong.SwingDetector()
         self._lock = threading.Lock()
@@ -263,6 +265,11 @@ class App:
             extra.update(self._hue_inputs(block, t))  # M12
         if mode == "pong":
             extra["pong_state"] = self._pong_tick(t, dt)  # M15
+        if mode == "wave":
+            if self._wave is None:
+                self._wave = wave.WaveField(cfg.leds.count)
+            self._wave.step(dt, levels, bool(fired))
+            extra["wave_field"] = self._wave
         if self.voice is not None:
             self._feed_voice(t)  # M14
         voice = features.is_voice(block, cfg.audio.rate, floor_db)
@@ -297,7 +304,7 @@ class App:
         layers: list[tuple[np.ndarray, float]] = [(base, 1.0)]
         if mode in ("music", "vu"):
             env = _flash_envelope(self._flash_strength, self._last_onset_t, t)
-            if env > _FLASH_MIN:
+            if env > 0.0:
                 layers.append((np.full_like(base, 255), env))
         rgb = _composite(layers)
         scaled = np.round(rgb.astype(np.float64) * min(max(cfg.leds.brightness, 0.0), 1.0))
@@ -627,6 +634,7 @@ def render(
     t_since_onset: float = 1e9,
     hal_t: float | None = None,
     pong_state: pong.PongState | None = None,
+    wave_field: wave.WaveField | None = None,
 ) -> np.ndarray:
     """The frame for one mode, before brightness and current cap.
 
@@ -679,4 +687,7 @@ def render(
         return np.zeros((n, 3), np.uint8) if frame is None else frame
     if mode == "pong":
         return _unbuilt(n)  # M15
+    if mode == "wave":
+        # wave_field is stepped by App.step; None (render called bare) is black.
+        return np.zeros((n, 3), np.uint8) if wave_field is None else wave_field.render()
     raise ValueError(f"unknown mode {mode!r}")
