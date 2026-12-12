@@ -1,0 +1,116 @@
+#!/usr/bin/env -S uv run --with opencv-python-headless python
+"""Write printable ArUco sheets for camera calibration (ledroom.camcal).
+
+    scripts/aruco-print OUTDIR [--size-mm 150] [--dpi 300] [--ids 0-9] [--paper letter|a4]
+
+OUTDIR gets:
+  markers_NN.png  DICT_4X4_50 room markers, as many per page as fit, each with a white quiet
+                  zone of one module and "id N, S mm" printed beside it. Default: ids 0-9
+                  at 150 mm (one per Letter or A4 page).
+  charuco.png     the ChArUco board for `camcal intrinsics` (7x5 squares, 30 mm squares,
+                  22 mm markers, DICT_5X5_50), landscape.
+
+Print at 100 % / "actual size" with no fit-to-page, then measure the black square of a
+marker and the board's squares with a ruler: the measured values go into
+config/markers.toml (size_m). PNGs carry their dpi, so most print dialogs size them right.
+"""
+
+import argparse
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import camcal  # noqa: E402
+
+PAPER_IN = {"letter": (8.5, 11.0), "a4": (8.27, 11.69)}
+MARGIN_PX = 60  # printers cut off about 5 mm
+LABEL_PX = 90  # height of the text row under each marker
+
+
+def parse_ids(text: str) -> list[int]:
+    """'0-9' or '0,3,5' or '0-3,7' -> [ids]."""
+    ids: list[int] = []
+    for part in text.split(","):
+        lo, _, hi = part.partition("-")
+        ids.extend(range(int(lo), int(hi or lo) + 1))
+    return ids
+
+
+def save_png(path: Path, img: np.ndarray, dpi: int) -> None:
+    """Write ``img`` with a pHYs chunk so printers know the real size."""
+    data = cv2.imencode(".png", img)[1].tobytes()
+    ppm = round(dpi / 0.0254)
+    body = b"pHYs" + struct.pack(">IIB", ppm, ppm, 1)
+    chunk = struct.pack(">I", 9) + body + struct.pack(">I", zlib.crc32(body))
+    path.write_bytes(data[:33] + chunk + data[33:])  # after the 8-byte signature + IHDR
+
+
+def text(img: np.ndarray, s: str, x: int, y: int, scale: float) -> None:
+    cv2.putText(img, s, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, 0, max(2, int(scale * 2)))
+
+
+def marker_pages(ids, size_mm, dpi, paper):
+    dic = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, camcal.ROOM_DICT))
+    w_in, h_in = PAPER_IN[paper]
+    page_w, page_h = round(w_in * dpi), round(h_in * dpi)
+    side = round(size_mm / 25.4 * dpi)
+    quiet = -(-side // 6)  # one module of the 6x6 grid, rounded up
+    cell_w, cell_h = side + 2 * quiet, side + 2 * quiet + LABEL_PX
+    cols = (page_w - 2 * MARGIN_PX) // cell_w
+    rows = (page_h - 2 * MARGIN_PX) // cell_h
+    if cols < 1 or rows < 1:
+        raise SystemExit(f"{size_mm} mm markers do not fit on {paper} paper")
+    per_page = cols * rows
+    for first in range(0, len(ids), per_page):
+        page = np.full((page_h, page_w), 255, np.uint8)
+        for k, mid in enumerate(ids[first : first + per_page]):
+            r, c = divmod(k, cols)
+            x0 = MARGIN_PX + c * cell_w + quiet
+            y0 = MARGIN_PX + r * cell_h + quiet
+            page[y0 : y0 + side, x0 : x0 + side] = cv2.aruco.generateImageMarker(dic, mid, side)
+            text(page, f"id {mid}, {size_mm:g} mm", x0, y0 + side + quiet + 60, 1.4)
+        yield page
+
+
+def board_page(dpi, paper):
+    w_in, h_in = PAPER_IN[paper]
+    page_w, page_h = round(h_in * dpi), round(w_in * dpi)  # landscape
+    cols, rows = camcal.BOARD_SQUARES
+    sq = round(camcal.BOARD_SQUARE_M * 1000 / 25.4 * dpi)
+    if cols * sq > page_w or rows * sq > page_h:
+        raise SystemExit(f"the ChArUco board does not fit on {paper} paper at {dpi} dpi")
+    board = camcal.make_board().generateImage((cols * sq, rows * sq), marginSize=0, borderBits=1)
+    page = np.full((page_h, page_w), 255, np.uint8)
+    x0, y0 = (page_w - cols * sq) // 2, (page_h - rows * sq) // 2
+    page[y0 : y0 + rows * sq, x0 : x0 + cols * sq] = board
+    caption = (f"ChArUco {cols}x{rows}, {camcal.BOARD_SQUARE_M * 1000:g} mm squares, "
+               f"{camcal.BOARD_MARKER_M * 1000:g} mm markers, {camcal.BOARD_DICT}")
+    text(page, caption, x0, max(60, y0 - 30), 1.0)
+    return page
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("outdir", type=Path)
+    ap.add_argument("--size-mm", type=float, default=150.0, help="marker side (default 150)")
+    ap.add_argument("--dpi", type=int, default=300)
+    ap.add_argument("--ids", default="0-9", help="marker ids, e.g. 0-9 or 0,3,5")
+    ap.add_argument("--paper", choices=sorted(PAPER_IN), default="letter")
+    args = ap.parse_args()
+    args.outdir.mkdir(parents=True, exist_ok=True)
+    for n, page in enumerate(marker_pages(parse_ids(args.ids), args.size_mm, args.dpi, args.paper)):
+        path = args.outdir / f"markers_{n:02d}.png"
+        save_png(path, page, args.dpi)
+        print(path)
+    path = args.outdir / "charuco.png"
+    save_png(path, board_page(args.dpi, args.paper), args.dpi)
+    print(path)
+
+
+if __name__ == "__main__":
+    main()

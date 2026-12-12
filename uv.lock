@@ -300,6 +300,9 @@ dependencies = [
 calib = [
     { name = "opencv-python-headless" },
 ]
+camera = [
+    { name = "opencv-python-headless" },
+]
 capture = [
     { name = "sounddevice" },
 ]
@@ -317,10 +320,11 @@ dev = [
 requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "opencv-python-headless", marker = "extra == 'calib'", specifier = ">=4.8" },
+    { name = "opencv-python-headless", marker = "extra == 'camera'", specifier = ">=4.8" },
     { name = "sounddevice", marker = "extra == 'capture'", specifier = ">=0.4.6" },
     { name = "vosk", marker = "extra == 'voice'", specifier = ">=0.3.45" },
 ]
-provides-extras = ["capture", "calib", "voice"]
+provides-extras = ["capture", "calib", "camera", "voice"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -10,6 +10,8 @@ dependencies = ["numpy>=1.26"]
 capture = ["sounddevice>=0.4.6"]
 # Camera calibration of LED positions (ledroom calibrate) only.
 calib = ["opencv-python-headless>=4.8"]
+# ArUco camera calibration and pose (ledroom.camcal, scripts/aruco-print); imported at call time.
+camera = ["opencv-python-headless>=4.8"]
 # HAL voice trigger (ledroom.voice.PhraseSpotter) only; imported at call time.
 voice = ["vosk>=0.3.45"]
 

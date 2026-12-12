@@ -1,0 +1,128 @@
+#!/usr/bin/env -S uv run --with matplotlib python
+"""Floor plan of what the calibrated cameras see, and how well they localise together.
+
+    scripts/camera-coverage [out.png] [--config DIR] [--what-if NAME X Y YAW ...] [--res 0.05]
+
+Reads config/cameras/<name>.json (intrinsics) and <name>_pose.json (pose) for every camera
+that has both (written by `python3 -m ledroom.camcal`). Draws each camera and its horizontal
+field-of-view wedge, the markers of config/markers.toml, and a heatmap of localisation
+quality over the floor: where at least two cameras see a point, the sine of the angle between
+their two viewing rays (1 = perpendicular, best; 0 = parallel, or seen by fewer than two).
+Grey = fewer than two cameras. Only the horizontal field of view counts; height and range are
+ignored.
+
+--what-if NAME X Y YAW moves a camera virtually (metres, degrees CCW from +x) and redraws,
+keeping its intrinsics; repeat it for several cameras. The moved camera is drawn dashed and
+the summary line says what the move changes, so placements can be compared before moving
+hardware. The room is the extent of config/room.toml (LED path and array positions) if it
+exists, else of the markers and cameras; both padded by 0.25 m.
+matplotlib comes from `uv run --with`, so it is not a project dependency.
+"""
+
+import argparse
+import math
+import sys
+import tomllib
+from dataclasses import replace
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.patches import Wedge
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import camcal  # noqa: E402
+
+PAD_M = 0.25
+WEDGE_RANGE_M = 3.0
+GOOD = 0.7  # quality counted as "good" in the summary line
+
+
+def room_points(config: Path) -> np.ndarray:
+    """(N, 2) points that bound the room: room.toml's LED path and arrays, if the file exists."""
+    path = config / "room.toml"
+    if not path.exists():
+        return np.empty((0, 2))
+    data = tomllib.loads(path.read_text())
+    pts = list(data.get("leds", {}).get("path", []))
+    pts += [a["position"] for a in data.get("array", [])]
+    return np.array(pts, dtype=float).reshape(-1, 2)
+
+
+def summarise(cams, grid) -> tuple[float, float]:
+    """(share of floor seen by >= 2 cameras, share with quality >= GOOD)."""
+    q = camcal.coverage_quality(cams, grid)
+    return float((q > 0).mean()), float((q >= GOOD).mean())
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("out", nargs="?", default="coverage.png")
+    ap.add_argument("--config", type=Path, default=camcal.CONFIG_DIR)
+    ap.add_argument("--what-if", nargs=4, action="append", default=[],
+                    metavar=("NAME", "X", "Y", "YAW"), help="move a camera virtually")
+    ap.add_argument("--res", type=float, default=0.05, help="grid step in metres")
+    args = ap.parse_args()
+
+    names = sorted(p.name[: -len("_pose.json")] for p in (args.config / "cameras").glob("*_pose.json")
+                   if (args.config / "cameras" / p.name.replace("_pose", "")).exists())
+    if not names:
+        raise SystemExit(f"no camera has both <name>.json and <name>_pose.json in "
+                         f"{args.config / 'cameras'}; run `python3 -m ledroom.camcal` first")
+    cams = [camcal.load_camera_view(n, args.config) for n in names]
+    moved = {}
+    for name, x, y, yaw in args.what_if:
+        if name not in names:
+            raise SystemExit(f"--what-if: unknown camera {name!r}; have {names}")
+        moved[name] = (float(x), float(y), float(yaw))
+    cams_now = [replace(c, x=moved[c.name][0], y=moved[c.name][1], yaw_deg=moved[c.name][2])
+                if c.name in moved else c for c in cams]
+
+    markers_path = args.config / "markers.toml"
+    markers = camcal.load_markers(markers_path)[1] if markers_path.exists() else {}
+    bounds = room_points(args.config)
+    if len(bounds) == 0:
+        bounds = np.array([m.center[:2] for m in markers.values()]
+                          + [(c.x, c.y) for c in cams_now], dtype=float).reshape(-1, 2)
+    lo, hi = bounds.min(axis=0) - PAD_M, bounds.max(axis=0) + PAD_M
+    xs = np.arange(lo[0], hi[0] + args.res, args.res)
+    ys = np.arange(lo[1], hi[1] + args.res, args.res)
+    gx, gy = np.meshgrid(xs, ys)
+    grid = np.column_stack([gx.ravel(), gy.ravel()])
+    q = camcal.coverage_quality(cams_now, grid).reshape(gx.shape)
+
+    fig, ax = plt.subplots(figsize=(8, 8 * (hi[1] - lo[1]) / max(hi[0] - lo[0], 1e-6) + 0.8))
+    ax.set_facecolor("#dddddd")
+    im = ax.pcolormesh(gx, gy, np.ma.masked_where(q <= 0, q), vmin=0, vmax=1, cmap="viridis",
+                       shading="auto")
+    fig.colorbar(im, ax=ax, label="localisation quality (sin of angle between rays)")
+    for m in markers.values():
+        ax.plot(*m.center[:2], "s", color="black", ms=5)
+        ax.annotate(str(m.id), m.center[:2], textcoords="offset points", xytext=(4, 4), fontsize=8)
+    for c in cams_now:
+        is_moved = c.name in moved
+        style = "--" if is_moved else "-"
+        ax.add_patch(Wedge((c.x, c.y), WEDGE_RANGE_M, c.yaw_deg - c.hfov_deg / 2,
+                           c.yaw_deg + c.hfov_deg / 2, fill=False, ls=style, ec="tab:red"))
+        ax.plot(c.x, c.y, "o", color="tab:red")
+        ax.annotate(c.name + (" (what-if)" if is_moved else ""), (c.x, c.y),
+                    textcoords="offset points", xytext=(6, -12), color="tab:red")
+        r = math.radians(c.yaw_deg)
+        ax.arrow(c.x, c.y, 0.4 * math.cos(r), 0.4 * math.sin(r), color="tab:red", head_width=0.06)
+    ax.set_xlim(lo[0] - 0.2, hi[0] + 0.2)  # wedges may leave the room; the room stays framed
+    ax.set_ylim(lo[1] - 0.2, hi[1] + 0.2)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    fig.savefig(args.out, dpi=130, bbox_inches="tight")
+
+    seen, good = summarise(cams_now, grid)
+    print(f"wrote {args.out}: {seen:.0%} of the floor seen by 2+ cameras, "
+          f"{good:.0%} with quality >= {GOOD}")
+    if moved:
+        seen0, good0 = summarise(cams, grid)
+        print(f"as calibrated: {seen0:.0%} seen by 2+, {good0:.0%} with quality >= {GOOD}")
+
+
+if __name__ == "__main__":
+    main()
