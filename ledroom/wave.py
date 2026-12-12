@@ -8,15 +8,16 @@ cross the strip in about 3 s. Hue = phase. With the focusing nonlinearity G on
 (i psi_t = -psi_xx / 2m - G |psi|^2 psi) a packet holds its shape as a bright
 soliton instead of spreading.
 
-"bloom" (BloomField): one linear field per frequency band, packets injected
+"bloom" (BloomField): BLOOM_BANDS linear fields spaced in log frequency, packets injected
 with zero mean momentum. They stay where they were injected and widen
 symmetrically, sigma(t) = sigma0 * sqrt(1 + (t / tau)^2), tau = 2 * m * sigma0^2.
 
 Both step with split-step Fourier: the kinetic propagator exp(-i k^2 dt / 2m)
 is exact in k-space, so the only approximations are the damping factors, and
 (wave only) the Strang splitting of the nonlinear phase. Brightness is
-proportional to |psi|^2 against a running peak (PeakNormalizer); BandTrigger
-decides when a band injects a packet.
+proportional to |psi|^2 against a running peak (PeakNormalizer). Packets are
+injected when a tonal track is born (peaks.PeakDetector), at x = X_LO + (X_HI - X_LO) *
+log-frequency position.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from __future__ import annotations
 import numpy as np
 
 from .leds import hsv_to_rgb
+from .peaks import Peak, log_position
 
 MASS = 168.0  # wave: kinetic mass; group velocity = k / MASS
 K0 = 2.0 * np.pi * 8.0  # mean packet wavenumber (rad per strip length)
@@ -32,12 +34,8 @@ WIDTH = 0.04  # packet psi envelope exp(-x^2 / 2 WIDTH^2), strip lengths (~12 LE
 GAMMA = 0.15  # uniform amplitude damping, 1/s
 EDGE_FRACTION = 0.05  # absorbing ramp length at each end
 EDGE_RATE = 40.0  # damping rate at the very end of the ramp, 1/s
-THRESHOLD = 0.3  # a band level crossing this upward injects a packet
-REARM_FRACTION = 0.7  # a band re-arms after falling below REARM_FRACTION * THRESHOLD
-COOLDOWN_S = 0.25  # per-band minimum time between injections
-BROADBAND_MIN = 4  # this many bands crossing in one step is a clap: inject nothing
 AMPLITUDE = 1.1  # psi amplitude of a packet injected at level 1
-X_LO, X_HI = 0.2, 0.8  # strip span the bands are spread over
+X_LO, X_HI = 0.1, 0.9  # strip span F_LO..F_HI is spread over (log frequency)
 FLOOR = 0.06  # brightness below this fraction of the running peak is black
 REF_DECAY_S = 3.0  # time constant of the running peak of |psi|^2
 REF_MIN = 0.5  # running-peak floor: a lone faint packet (|psi|^2 ~ 0.1) is not stretched to full
@@ -55,8 +53,8 @@ G = 1.0 / (MASS * (np.sqrt(np.pi) * WIDTH / 2.0) ** 2)
 BLOOM_SIGMA = 0.03  # std of |psi|^2 at injection, strip lengths (~9 LEDs at N = 300)
 BLOOM_TAU_S = 0.6
 BLOOM_MASS = BLOOM_TAU_S / (2.0 * BLOOM_SIGMA**2)
-BLOOM_BANDS = 7  # fields kept, one per frequency band
-BLOOM_HUE_SPAN = 0.75  # band b has hue b / B * BLOOM_HUE_SPAN, as effects.spectrum draws bars
+BLOOM_BANDS = 16  # fields kept, spaced evenly in log frequency
+BLOOM_HUE_SPAN = 0.75  # field b has hue b / (B - 1) * BLOOM_HUE_SPAN: red low, violet high
 
 
 def _damping_rate(n: int) -> np.ndarray:
@@ -67,34 +65,9 @@ def _damping_rate(n: int) -> np.ndarray:
     return GAMMA + EDGE_RATE * ramp
 
 
-class BandTrigger:
-    """Rising-edge detector for band levels, with cooldown and broadband guard.
-
-    update(t, levels) returns the bands that should inject now. A band fires when
-    its level crosses THRESHOLD upward while armed, and re-arms only after falling
-    below REARM_FRACTION * THRESHOLD, so a held level fires once. A band is
-    disarmed by every crossing, fired or not. If BROADBAND_MIN or more bands cross
-    in the same step (a clap), none fire. A band fires at most once per COOLDOWN_S.
-    """
-
-    def __init__(self) -> None:
-        self._armed = np.zeros(0, bool)
-        self._last = np.zeros(0)
-
-    def update(self, t: float, levels) -> list[int]:
-        lv = np.asarray(levels, dtype=float).reshape(-1)
-        if len(lv) != len(self._armed):
-            self._armed = np.ones(len(lv), bool)
-            self._last = np.full(len(lv), -np.inf)
-        above = lv > THRESHOLD
-        crossed = self._armed & above
-        self._armed = (self._armed & ~above) | (lv < REARM_FRACTION * THRESHOLD)
-        if int(crossed.sum()) >= BROADBAND_MIN:
-            return []
-        fire = [int(i) for i in np.flatnonzero(crossed) if t - self._last[i] >= COOLDOWN_S]
-        for i in fire:
-            self._last[i] = t
-        return fire
+def position(freq_hz: float) -> float:
+    """Strip position (0..1) of a frequency: log scale, F_LO -> X_LO, F_HI -> X_HI."""
+    return X_LO + (X_HI - X_LO) * log_position(freq_hz)
 
 
 class PeakNormalizer:
@@ -116,7 +89,7 @@ class PeakNormalizer:
 
 
 class WaveField:
-    """Complex field psi over n points, advanced by step(dt, levels)."""
+    """Complex field psi over n points, advanced by step(dt, peaks)."""
 
     def __init__(self, n: int, seed: int | None = None, g: float | None = None):
         """g is the focusing nonlinearity (default G; 0 = linear free particle)."""
@@ -130,7 +103,6 @@ class WaveField:
         self._cache_dt = -1.0
         self._kin = np.ones(self.n, np.complex128)
         self._damp = np.ones(self.n)
-        self._trigger = BandTrigger()
         self._norm = PeakNormalizer()
         self._t = 0.0
 
@@ -140,17 +112,14 @@ class WaveField:
         env = np.exp(-0.5 * ((self._x - x) / WIDTH) ** 2)
         self.psi += amplitude * env * np.exp(1j * (k * (self._x - x) + phase))
 
-    def step(self, dt: float, levels) -> None:
-        """Advance dt seconds: inject a packet for each band that just crossed
-        THRESHOLD, then propagate (kinetic + nonlinear phase) and damp."""
+    def step(self, dt: float, peaks: list[Peak]) -> None:
+        """Advance dt seconds: inject a packet (random direction) for each track born
+        this step, then propagate (kinetic + nonlinear phase) and damp."""
         self._t += dt
-        levels = np.asarray(levels, dtype=float).reshape(-1)
-        nb = len(levels)
-        for i in self._trigger.update(self._t, levels):
-            frac = i / (nb - 1) if nb > 1 else 0.5
-            k = self._rng.choice((-1.0, 1.0)) * K0 * (1.0 + K_JITTER * self._rng.uniform(-1, 1))
-            amp = AMPLITUDE * min(max(float(levels[i]), 0.2), 1.0)
-            self.inject(X_LO + (X_HI - X_LO) * frac, amp, k)
+        for p in peaks:
+            if p.born:
+                k = self._rng.choice((-1.0, 1.0)) * K0 * (1.0 + K_JITTER * self._rng.uniform(-1, 1))
+                self.inject(position(p.freq_hz), AMPLITUDE * min(max(p.level, 0.2), 1.0), k)
         if abs(dt - self._cache_dt) > 1e-9:
             self._cache_dt = dt
             self._kin = np.exp(-0.5j * self._k**2 * dt / MASS)
@@ -179,7 +148,8 @@ class WaveField:
 
 
 class BloomField:
-    """One linear complex field per band; zero-momentum packets that widen in place."""
+    """BLOOM_BANDS linear complex fields, one per log-frequency slot; packets start at zero
+    momentum and widen in place."""
 
     def __init__(self, n: int, seed: int | None = None, bands: int = BLOOM_BANDS):
         self.n = int(n)
@@ -192,30 +162,29 @@ class BloomField:
         self._cache_dt = -1.0
         self._kin = np.ones(self.n, np.complex128)
         self._damp = np.ones(self.n)
-        self._trigger = BandTrigger()
         self._norm = PeakNormalizer()
         self._t = 0.0
-        hue = np.arange(self.bands) / self.bands * BLOOM_HUE_SPAN
+        hue = np.arange(self.bands) / max(self.bands - 1, 1) * BLOOM_HUE_SPAN
         self._colors = hsv_to_rgb(hue, 1.0, 1.0).astype(float) / 255.0  # (bands, 3)
 
-    def centre(self, band: int) -> float:
-        """Strip position (0..1) where the band's packets are injected."""
-        frac = band / (self.bands - 1) if self.bands > 1 else 0.5
-        return X_LO + (X_HI - X_LO) * frac
+    def field_for(self, x: float) -> int:
+        """Index of the field whose log-frequency slot is nearest strip position x (0..1)."""
+        frac = (x - X_LO) / (X_HI - X_LO)
+        return int(np.clip(round(frac * (self.bands - 1)), 0, self.bands - 1))
 
-    def inject(self, band: int, amplitude: float) -> None:
-        """Add a zero-momentum Gaussian (|psi|^2 std BLOOM_SIGMA) with a random phase to a band."""
+    def inject(self, x: float, amplitude: float) -> None:
+        """Add a zero-momentum Gaussian (|psi|^2 std BLOOM_SIGMA) centred at x (0..1), with a
+        random phase, to the field nearest in log frequency."""
         phase = self._rng.uniform(0.0, 2.0 * np.pi)
-        env = np.exp(-(((self._x - self.centre(band)) / (2.0 * BLOOM_SIGMA)) ** 2))
-        self.psi[band] += amplitude * env * np.exp(1j * phase)
+        env = np.exp(-(((self._x - x) / (2.0 * BLOOM_SIGMA)) ** 2))
+        self.psi[self.field_for(x)] += amplitude * env * np.exp(1j * phase)
 
-    def step(self, dt: float, levels) -> None:
-        """Advance dt seconds: inject for bands that just crossed THRESHOLD, spread, damp."""
+    def step(self, dt: float, peaks: list[Peak]) -> None:
+        """Advance dt seconds: inject for tracks born this step, spread, damp."""
         self._t += dt
-        levels = np.asarray(levels, dtype=float).reshape(-1)
-        for i in self._trigger.update(self._t, levels):
-            if i < self.bands:
-                self.inject(i, AMPLITUDE * min(max(float(levels[i]), 0.2), 1.0))
+        for p in peaks:
+            if p.born:
+                self.inject(position(p.freq_hz), AMPLITUDE * min(max(p.level, 0.2), 1.0))
         if abs(dt - self._cache_dt) > 1e-9:
             self._cache_dt = dt
             self._kin = np.exp(-0.5j * self._k**2 * dt / BLOOM_MASS)

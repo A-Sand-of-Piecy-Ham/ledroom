@@ -3,12 +3,14 @@
 
     scripts/wave-live [--url http://smallpi:8437] [--fps 30] [--history 8] [--mode wave|bloom]
 
-Polls /api/status for the band levels, steps a local copy of
-ledroom.wave.WaveField (BloomField with --mode bloom) with them, and draws: the strip as it would look, |psi|^2
-and brightness along the strip, the band levels, and a scrolling waterfall of
-the last few seconds. The field runs from this checkout's wave.py, so a tuning
-edit shows on the next start without deploying. It is not the Pi's own field
-(different random draws), and a band that crosses and falls back between two polls is missed.
+Polls /api/status for the Pi's tonal peaks ([[hz, level], ...]), steps a local copy of
+ledroom.wave.WaveField (BloomField with --mode bloom) with them, and draws: the strip as it
+would look, |psi|^2 and brightness along the strip, the peaks (frequency on a log axis,
+height = level), and a scrolling waterfall of the last few seconds. The field runs from this
+checkout's wave.py, so a tuning edit shows on the next start without deploying. It is not the
+Pi's own field (different random draws). The status does not carry the tracker's "born" flag,
+so a peak counts as born here when no peak within 3% of its frequency was in the previous poll;
+a note that starts and stops between two polls is missed.
 """
 
 import argparse
@@ -24,7 +26,7 @@ import numpy as np
 from matplotlib.animation import FuncAnimation
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ledroom import wave  # noqa: E402
+from ledroom import peaks, wave  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://smallpi:8437")
@@ -34,16 +36,19 @@ ap.add_argument("--n", type=int, default=300, help="LED count")
 ap.add_argument("--mode", choices=("wave", "bloom"), default="wave")
 args = ap.parse_args()
 
-latest = {"levels": [0.0] * 7}
+latest: dict = {"peaks": []}  # [[hz, level], ...] from the newest poll
+seen: list[float] = []  # frequencies of the previous poll's peaks, for the born test
+lock = threading.Lock()
 
 
 def poll() -> None:
-    """Fetch status as fast as the Pi answers; the draw loop reads the latest levels."""
+    """Fetch status as fast as the Pi answers; each poll's peaks are queued for the draw loop."""
     while True:
         try:
             with urllib.request.urlopen(args.url + "/api/status", timeout=1) as r:
                 d = json.load(r)
-            latest["levels"] = d.get("levels") or latest["levels"]
+            with lock:
+                latest["peaks"] = d.get("peaks") or []
         except OSError:
             time.sleep(0.5)
 
@@ -69,17 +74,26 @@ ax_line.set(ylim=(0, 1.5), xlim=(0, args.n))
 ax_line.legend(loc="upper right")
 im_fall = ax_fall.imshow(fall, aspect="auto", extent=(0, args.n, args.history, 0))
 ax_fall.set(ylabel="seconds ago", xlabel="LED")
-bars = ax_bands.bar(range(7), np.zeros(7))
-ax_bands.axhline(wave.THRESHOLD, color="r", lw=0.8)
-ax_bands.set(ylim=(0, 1.2), title="band levels (red = THRESHOLD)")
+stems = ax_bands.stem([peaks.F_LO], [0.0])
+ax_bands.set(xscale="log", xlim=(peaks.F_LO, peaks.F_HI), ylim=(0, 1.1), title="tonal peaks")
+ax_bands.set_xlabel("Hz")
 last_t = [time.monotonic()]
+
+
+def as_peaks(raw: list[list[float]]) -> list[peaks.Peak]:
+    """Peak tuples for the field; born = no peak within 3% in the previous frame's list."""
+    out = [peaks.Peak(float(hz), float(lv), not any(abs(hz / s - 1.0) < 0.03 for s in seen)) for hz, lv in raw]
+    seen[:] = [p.freq_hz for p in out]
+    return out
 
 
 def frame(_):
     now = time.monotonic()
     dt, last_t[0] = min(now - last_t[0], 0.1), now
-    levels = np.asarray(latest["levels"], float)
-    field.step(dt, levels)
+    with lock:
+        raw = list(latest["peaks"])
+    found = as_peaks(raw)
+    field.step(dt, found)
     rgb = field.render()
     fall[1:] = fall[:-1]
     fall[0] = rgb
@@ -88,8 +102,9 @@ def frame(_):
     l_dens.set_ydata(np.abs(total) ** 2)
     l_v.set_ydata(field.brightness())  # v = clip((p / ref - FLOOR) / (1 - FLOOR), 0, 1)
     im_fall.set_data(fall)
-    for b, h in zip(bars, levels, strict=False):
-        b.set_height(h)
+    ax_bands.clear()
+    ax_bands.stem([p.freq_hz for p in found] or [peaks.F_LO], [p.level for p in found] or [0.0])
+    ax_bands.set(xscale="log", xlim=(peaks.F_LO, peaks.F_HI), ylim=(0, 1.1), title="tonal peaks")
     return ()
 
 
