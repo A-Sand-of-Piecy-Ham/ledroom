@@ -28,6 +28,13 @@ read this page only to know what the implementer was told.
 - `ArrayStream`, `list_devices`, `record`, `run_doa_monitor` and `run_service`
   open sound hardware or the real strip. Tests never call them; Checkpoint B
   checks them by hand on the Pi. Do not add a hardware test.
+- `DepthSource`, the real Vosk recognizer inside `PhraseSpotter`, `run_calibration`
+  and the scripts in `pc/` (`play_wav`, `synthesize_speech`, both `main`s) need a
+  Kinect, a model, a camera or Windows. Tests never call them; Checkpoint D
+  checks them by hand. Tests use `FakeRecognizer`-style fakes and fake depth
+  sources. `pc/` is not a package: tests load it with
+  `importlib.util.spec_from_file_location`. The stub check scans `ledroom/` only,
+  so before PASS on M14, `grep -rn 'NotImplementedError("M14' pc/` must be empty.
 - `uv run ruff` or `uv run pytest` printing a one-time environment sync line.
 
 ## The loop
@@ -222,6 +229,9 @@ a `deviation` row.
 
 - **numpy only for DSP** (SRP-PHAT, spectral flux, log-mel, softmax
   regression). No scipy, torch or librosa. Reason: few dependencies on the Pi.
+  One exception: `vosk` (the `voice` extra), imported at call time inside
+  `PhraseSpotter` only when no recognizer is passed in. Reason: tests and
+  imports must work without it.
 - **`sounddevice` is imported only inside `capture.ArrayStream` and
   `list_devices`, at call time.** Reason: tests and imports must work without
   PortAudio.

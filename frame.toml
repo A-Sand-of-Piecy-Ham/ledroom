@@ -209,3 +209,60 @@ what = "Checkpoint C: the owner runs the test modes and ledroom calibrate on the
 needs = ["M10", "M11"]
 tier = "T1"
 status = ""
+
+# --- Added 2026-12-12 for extension D: hue mode, HAL, voice trigger, Pong ---
+# (T1 plan docs/frames/D-plan.md, owner "Yes, build it" 2026-12-12). M13, M14 and
+# M15 all edit app.py, in their own methods only (the seams are in the frame);
+# expect a trivial merge at worst.
+
+[[milestone]]
+id = "M12"
+what = "Hue mode: spectral_centroid, hue_wash, App._hue_inputs"
+needs = ["M6"]
+tier = "T3"
+effort = "low"
+value = 4
+estimate = "30k, 12 calls"   # M10 (three small effects on haiku) is the class
+test = ["uv run pytest -q --tb=short tests/test_m12_hue.py tests/test_m6_app.py tests/test_m7_api.py tests/test_m10_effects.py"]
+status = ""
+
+[[milestone]]
+id = "M13"
+what = "HAL sequence: red_eye, hal_eye, hal_frame, App.trigger_hal, POST /api/hal"
+needs = ["M6", "M7"]
+tier = "T2"
+effort = "medium"
+value = 1
+estimate = "60k, 20 calls"   # M11 is the class: pure effects plus app wiring
+test = ["uv run pytest -q --tb=short tests/test_m13_hal.py tests/test_m6_app.py tests/test_m7_api.py"]
+status = ""
+
+[[milestone]]
+id = "M14"
+what = "Voice trigger: PhraseSpotter, EventLog, GET /api/events, App._feed_voice, pc/ scripts"
+needs = ["M13"]
+tier = "T2"
+effort = "medium"
+value = 2
+estimate = "80k, 30 calls"   # M7 (api) plus M9-sized pure code; pc/ stubs are not gated
+test = ["uv run pytest -q --tb=short tests/test_m14_voice.py tests/test_m13_hal.py tests/test_m7_api.py"]
+status = ""
+
+[[milestone]]
+id = "M15"
+what = "Kinect Pong: step, render_pong, swing detection, DepthSource, App pong mode"
+needs = ["M6", "M7"]
+tier = "T2"
+effort = "medium"
+value = 3
+estimate = "80k, 30 calls"   # M11 plus a state machine
+test = ["uv run pytest -q --tb=short tests/test_m15_pong.py tests/test_m6_app.py tests/test_m7_api.py"]
+status = ""
+
+[[milestone]]
+id = "D"
+kind = "checkpoint"
+what = "Checkpoint D: the owner plays Pong with the Kinect and triggers HAL by voice and by POST"
+needs = ["M12", "M13", "M14", "M15"]
+tier = "T1"
+status = ""
