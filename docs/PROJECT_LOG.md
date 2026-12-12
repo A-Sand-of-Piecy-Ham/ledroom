@@ -33,6 +33,25 @@ more than a phrase goes in "Decisions" above.
 
 ## TODO
 
+- **Wire the voice trigger into ledroom run (M14 follow-up)**
+  (2026-12-12). M14 merged (PASS, 469 tests) but cli run / run_service
+  never build PhraseSpotter or EventLog: App(voice=..., events=...) seams
+  exist, nothing passes them, and room.toml has no [voice] model_dir. Fix:
+  in run, if a configured Vosk model dir exists build
+  PhraseSpotter(model_dir) and EventLog() and pass both to App and the
+  API. Then on the Pi: pip install vosk, fetch
+  vosk-model-small-en-us-0.15; on the PC: run pc/render_hal_audio.py then
+  pc/hal_voice.py. Also delete the last docs/log.jsonl row (bogus M14
+  deviation, per its implementer). Frame lesson: the if-then row 'For:
+  line needs behaviour no milestone owns' was not applied to the run
+  wiring.
+- **Finish WLED/Pi bring-up for checkpoint C** (2026-12-12). WLED at
+  100.71.20.252 (The Station, set via Improv 2026-12-12) needs a DHCP
+  reservation; both outputs GPIO16/GPIO2 mirrored at 300 LEDs until the
+  strip's pin is known; Pi config/room.toml path is a placeholder until
+  the user gives the hung strip's geometry; then checkpoint C (test modes
+  + ledroom calibrate with PS3 Eye /dev/video9). Configure WLED from the
+  PC: Tailscale CGNAT rule drops LAN replies on the Pi.
 - Checkpoint B owner step: clap calibration (bearing sign, channel order, Kinect `mic_x`, `gain_db`).
 - Hand-checked at Checkpoint B, not tested: `ArrayStream`, `list_devices`, `record`, `run_doa_monitor`, `run_service`, the dashboard page.
 - Create the GitHub repo and push `frame/ledroom` after T1 review (not done by the frame build).
