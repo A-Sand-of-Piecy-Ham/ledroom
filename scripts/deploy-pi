@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Deploy the frame to the Pi: copy the tree, sync the venv, install the unit,
+# restart the service. Replaces by hand: rsync, pip install, sudo install, systemctl.
+#
+#   scripts/deploy-pi                          deploy to user@smallpi
+#   LEDROOM_HOST=user@otherpi scripts/deploy-pi
+#
+# config/room.toml on the Pi is never copied or deleted. Needs rsync and ssh
+# here, and sudo on the Pi (ssh -t lets sudo ask for its password).
+# Not run against the Pi until Checkpoint B.
+set -euo pipefail
+
+HOST="${LEDROOM_HOST:-user@smallpi}"
+REMOTE_DIR="ledroom"   # under the Pi user's home; deploy/ledroom.service hardcodes /home/user/ledroom
+
+cd "$(dirname "$0")/.."
+
+rsync -az --delete \
+  --exclude .git --exclude .venv --exclude .claude --exclude __pycache__ \
+  --exclude data --exclude config/room.toml \
+  ./ "$HOST:$REMOTE_DIR/"
+
+ssh -t "$HOST" "set -e; cd $REMOTE_DIR; \
+  [ -x .venv/bin/ledroom ] || python3 -m venv .venv; \
+  .venv/bin/pip install -q --upgrade '.[capture]'; \
+  sudo install -m 644 deploy/ledroom.service /etc/systemd/system/ledroom.service; \
+  sudo systemctl daemon-reload; \
+  sudo systemctl enable ledroom.service; \
+  sudo systemctl restart ledroom.service; \
+  systemctl is-active ledroom.service"

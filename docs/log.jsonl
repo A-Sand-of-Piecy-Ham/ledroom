@@ -24,3 +24,8 @@
 {"kind":"gap","milestone":"M7","where":"ledroom/api.py Handler.log_message","silent_on":"a log line per request","chose":"suppressed, the dashboard polls about 4 times a second"}
 {"kind":"gap","milestone":"M7","where":"ledroom/api.py make_server","silent_on":"where index.html is read from, and when","chose":"read once from ledroom/static next to the module when make_server runs; a missing file fails there"}
 {"kind":"gap","milestone":"M7","where":"ledroom/static/index.html","silent_on":"layout and polling beyond GET / returning HTML","chose":"mode buttons, levels, bearing rays and position on a room plan drawn from /api/config; polls /api/status every 250 ms; no external assets"}
+{"kind":"gap","milestone":"M8","where":"deploy/ledroom.service, scripts/deploy-pi","silent_on":"the Pi's checkout path and venv location","chose":"/home/user/ledroom checkout, /home/user/ledroom/.venv with the package pip-installed, ExecStart its ledroom console script"}
+{"kind":"gap","milestone":"M8","where":"README.md","silent_on":"README.md does not exist in the repo yet; its content","chose":"new README: title, local run, and a Deploy section"}
+{"kind":"gap","milestone":"M8","where":"scripts/deploy-pi","silent_on":"whether config/room.toml goes to the Pi","chose":"never copied or deleted by the script (rsync excludes it); placed on the Pi once by hand from config/room.example.toml"}
+{"kind":"gap","milestone":"M8","where":"scripts/deploy-pi","silent_on":"sudo on the Pi for the unit install and systemctl","chose":"ssh -t so sudo can prompt; unit installed to /etc/systemd/system"}
+{"kind":"deviation","milestone":"M8","what":"RestartSec=5 in deploy/ledroom.service","why":"tuning constant: pause before restarting a failed app, so a crash loop does not spin"}
