@@ -132,7 +132,7 @@ estimate = "150k, 60 calls"
 # run_doa_monitor and run_service touch hardware; they are checked by hand at
 # Checkpoint B. Their stubs are still part of this milestone's stub gate.
 test = ["uv run pytest -q --tb=short tests/test_m6_app.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "M7"
