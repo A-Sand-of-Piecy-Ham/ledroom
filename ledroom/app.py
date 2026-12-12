@@ -293,7 +293,13 @@ class App:
         first remembered mode (never restore to "hal"). Then, if self.events is
         not None, self.events.publish("hal") (outside the lock). Returns None.
         """
-        raise NotImplementedError("M13: App.trigger_hal")
+        with self._lock:
+            if self._hal_start is None:
+                self._hal_prev_mode = self._mode
+            self._hal_start = self._clock()
+            self._mode = "hal"
+        if self.events is not None:
+            self.events.publish("hal")
 
     def _hal_tick(self, t: float) -> float | None:
         """M13. Called by step only while a trigger is active. elapsed = t -
@@ -301,7 +307,17 @@ class App:
         Otherwise the sequence is over: restore the remembered mode (set_mode),
         clear the start and return None, so that this very frame already renders
         the restored mode."""
-        raise NotImplementedError("M13: App._hal_tick")
+        with self._lock:
+            start = self._hal_start
+            prev = self._hal_prev_mode
+            if start is None:
+                return None
+            elapsed = t - start
+            if elapsed < effects.HAL_TOTAL_S:
+                return max(elapsed, 0.0)
+            self._hal_start = None
+        self.set_mode(prev)
+        return None
 
     def _feed_voice(self, t: float) -> None:
         """M14. Give the PhraseSpotter the audio that arrived since the previous
@@ -545,7 +561,10 @@ def render(
     if mode == "hue":
         return _unbuilt(n)  # M12
     if mode == "hal":
-        return _unbuilt(n)  # M13
+        if hal_t is None:
+            return effects.hal_eye(n, t)
+        frame = effects.hal_frame(n, hal_t)
+        return np.zeros((n, 3), np.uint8) if frame is None else frame
     if mode == "pong":
         return _unbuilt(n)  # M15
     raise ValueError(f"unknown mode {mode!r}")

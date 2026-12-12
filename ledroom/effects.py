@@ -186,7 +186,13 @@ def red_eye(
     channel is 0 at blink 0. Works for a centre outside 0..count-1 (the glow
     just clips). Returns a new (count, 3) uint8 array.
     """
-    raise NotImplementedError("M13: red_eye")
+    d = np.arange(count, dtype=np.float64) - center
+    g = np.exp(-(d**2) / (2 * width**2))
+    c = np.exp(-(d**2) / (2 * (core / 2) ** 2))
+    glow = np.array([255.0, 0.0, 0.0])
+    hot = np.array([255.0, 170.0, 90.0])
+    rgb = (glow * (g * (1 - c))[:, None] + hot * c[:, None]) * float(np.clip(blink, 0.0, 1.0))
+    return np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
 
 
 def hal_eye(count: int, u: float) -> np.ndarray:
@@ -198,7 +204,9 @@ def hal_eye(count: int, u: float) -> np.ndarray:
     eye is open at u = 0). Returns red_eye(count, centre, blink=blink).
     `app.render("hal")` with no trigger shows this at u = t.
     """
-    raise NotImplementedError("M13: hal_eye")
+    centre = (count - 1) / 2 * (1 + np.sin(2 * np.pi * u / HAL_EYE_PERIOD_S))
+    shut = (u % HAL_BLINK_EVERY_S) >= HAL_BLINK_EVERY_S - HAL_BLINK_S
+    return red_eye(count, float(centre), blink=0.0 if shut else 1.0)
 
 
 def hal_frame(count: int, t: float) -> np.ndarray | None:
@@ -211,4 +219,12 @@ def hal_frame(count: int, t: float) -> np.ndarray | None:
     HAL_EYE_START_S <= t < HAL_TOTAL_S. From HAL_TOTAL_S on: None (the sequence is
     over; the app restores the previous mode).
     """
-    raise NotImplementedError("M13: hal_frame")
+    if t >= HAL_TOTAL_S:
+        return None
+    if t >= HAL_EYE_START_S:
+        return hal_eye(count, t - HAL_EYE_START_S)
+    if t >= HAL_DARK_S:
+        k = (t - HAL_DARK_S) % (HAL_FLASH_ON_S + HAL_FLASH_OFF_S)
+        if k < HAL_FLASH_ON_S:
+            return solid(count, HAL_FLASH_COLOR)
+    return np.zeros((count, 3), np.uint8)
