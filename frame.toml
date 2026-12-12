@@ -200,7 +200,7 @@ effort = "medium"
 value = 2
 estimate = "60k, 20 calls"   # M2 and M4 on sonnet measured about 30k, 11 calls each
 test = ["uv run pytest -q --tb=short tests/test_m11_calib.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "C"

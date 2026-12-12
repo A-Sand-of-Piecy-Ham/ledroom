@@ -118,7 +118,9 @@ class App:
         cfg.leds.map is set (a camera calibration, M11), else
         leds.led_positions(cfg.leds.path, cfg.leds.count)."""
         if cfg.leds.map:
-            raise NotImplementedError("M11: load_led_xy")
+            from . import calib
+
+            return calib.load_map(cfg.leds.map, cfg.leds.count)
         return leds.led_positions(cfg.leds.path, cfg.leds.count)
 
     @property
