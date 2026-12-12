@@ -1,0 +1,36 @@
+# Copy to config/markers.toml (git-ignored) and edit. Metres, degrees, room frame
+# (x, y on the floor, z up; angles counter-clockwise from +x). Print with
+# `scripts/aruco-print OUTDIR` (DICT_4X4_50, ids 0-9), measure the printed black
+# square's side and put the measured value in size_m.
+
+size_m = 0.150   # side of the black square, not the paper
+
+# kind = "wall":  vertical; yaw_deg is the direction the printed face points
+#                 (a marker on the left wall x = 0 facing into the room: 0;
+#                 on the bottom wall y = 0: 90; on the right wall x = 5: 180).
+# kind = "floor": lying face up; yaw_deg is the direction of the marker's top edge.
+# center = [x, y, z] of the middle of the square, measured with a tape.
+
+[[marker]]
+id = 0
+center = [0.0, 2.0, 1.2]
+kind = "wall"
+yaw_deg = 0.0
+
+[[marker]]
+id = 1
+center = [2.5, 0.0, 1.2]
+kind = "wall"
+yaw_deg = 90.0
+
+[[marker]]
+id = 2
+center = [5.0, 2.0, 1.2]
+kind = "wall"
+yaw_deg = 180.0
+
+[[marker]]
+id = 3
+center = [2.5, 2.0, 0.0]
+kind = "floor"
+yaw_deg = 90.0

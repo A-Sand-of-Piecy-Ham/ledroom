@@ -5,6 +5,8 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 /config/room.toml
+/config/markers.toml
+/config/cameras/
 /data/
 /.claude/worktrees/
 models/
