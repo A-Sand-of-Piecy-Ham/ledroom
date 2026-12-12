@@ -81,6 +81,19 @@ def play_wav(path: str) -> None:
     winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
 
 
+def _play_aplay(path: str, device: str | None) -> None:
+    """Linux (the Pi): start aplay without waiting. device is an ALSA name such
+    as plughw:CARD=sndrpihifiberry,DEV=0 (the PiCar-X HAT speaker); None uses
+    ALSA's default. A failed start is printed, never raised, so the loop lives."""
+    import subprocess
+
+    cmd = ["aplay", "-q", *(["-D", device] if device else []), path]
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except OSError as e:
+        print(f"aplay failed: {e}", file=sys.stderr, flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI: --url (default DEFAULT_URL) and --wav (default hal.wav beside this
     file). Poll with fetch_event, play with play_wav, run until Ctrl-C (return
@@ -89,7 +102,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Play HAL's voice when the Pi says so.")
     parser.add_argument("--url", default=DEFAULT_URL)
     parser.add_argument("--wav", default=str(Path(__file__).resolve().with_name("hal.wav")))
+    parser.add_argument(
+        "--device", default=None, help="ALSA device for aplay (Linux only; ignored on Windows)"
+    )
     args = parser.parse_args(argv)
+    if sys.platform == "win32":
+        play = lambda: play_wav(args.wav)  # noqa: E731
+    else:
+        play = lambda: _play_aplay(args.wav, args.device)  # noqa: E731
     if not Path(args.wav).is_file():
         print(f"{args.wav} not found: run render_hal_audio.py first", file=sys.stderr)
         return 2
@@ -97,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         listen(
             lambda after: fetch_event(args.url, after),
-            lambda: play_wav(args.wav),
+            play,
         )
     except KeyboardInterrupt:
         pass
