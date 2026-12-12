@@ -36,7 +36,8 @@ class Bearing:
 
 def theta_grid(step_deg: float) -> np.ndarray:
     """Bearings -90..90 inclusive at step_deg spacing (both ends included)."""
-    raise NotImplementedError("M4: theta_grid")
+    n = int(round(180.0 / step_deg)) + 1
+    return -90.0 + step_deg * np.arange(n)
 
 
 def srp_phat(
@@ -57,7 +58,26 @@ def srp_phat(
     Returns (K,) for K = len(thetas_deg). The peak is at the source bearing in
     the convention above (a source at theta delays mic m by -x_m sin(theta)/c).
     """
-    raise NotImplementedError("M4: srp_phat")
+    frames = np.asarray(frames, dtype=float)
+    mic_x = np.asarray(mic_x, dtype=float)
+    thetas = np.asarray(thetas_deg, dtype=float)
+    n, m = frames.shape
+    spec = np.fft.rfft(frames * np.hanning(n)[:, None], axis=0)  # (bins, M)
+    freqs = np.fft.rfftfreq(n, 1.0 / rate)
+    band = (freqs >= fmin) & (freqs <= fmax)
+    if not band.any():
+        raise ValueError("no rfft bins between fmin and fmax")
+    spec, f = spec[band], freqs[band]
+    sin_t = np.sin(np.radians(thetas))  # (K,)
+    power = np.zeros(len(thetas))
+    for i in range(m - 1):
+        for j in range(i + 1, m):
+            cross = spec[:, i] * np.conj(spec[:, j])
+            r = cross / (np.abs(cross) + 1e-12)  # (bins,)
+            # exp(-2j pi f (x_i - x_j) sin(theta) / c), shape (bins, K)
+            steer = np.exp(-2j * np.pi * np.outer(f, sin_t) * (mic_x[i] - mic_x[j]) / c)
+            power += np.real(r @ steer)
+    return power
 
 
 def estimate_bearing(
@@ -69,4 +89,13 @@ def estimate_bearing(
     fmax: float = 4000.0,
 ) -> Bearing:
     """srp_phat over theta_grid(step_deg), reduced to a Bearing (see Bearing for sharpness)."""
-    raise NotImplementedError("M4: estimate_bearing")
+    frames = np.asarray(frames, dtype=float)
+    grid = theta_grid(step_deg)
+    p = srp_phat(frames, mic_x, rate, grid, fmin, fmax)
+    k = int(np.argmax(p))
+    m = frames.shape[1]
+    freqs = np.fft.rfftfreq(frames.shape[0], 1.0 / rate)
+    bins = int(np.count_nonzero((freqs >= fmin) & (freqs <= fmax)))
+    pmax = float(p[k])
+    sharp = min(max(pmax / (m * (m - 1) / 2 * bins), 0.0), 1.0)
+    return Bearing(theta_deg=float(grid[k]), sharpness=sharp, power=pmax)

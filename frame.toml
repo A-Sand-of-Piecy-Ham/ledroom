@@ -97,7 +97,7 @@ effort = "high"
 value = 2
 estimate = "100k, 45 calls"
 test = ["uv run pytest -q --tb=short tests/test_m4_doa.py"]
-status = ""
+status = "done"
 
 [[milestone]]
 id = "A"

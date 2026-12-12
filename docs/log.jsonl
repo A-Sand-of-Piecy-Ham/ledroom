@@ -8,3 +8,4 @@
 {"kind":"gap","milestone":"M3","where":"ledroom/features.py OnsetDetector.update","silent_on":"frames before the median has a full history","chose":"median over the flux frames seen so far; the first frame never fires"}
 {"kind":"gap","milestone":"M3","where":"ledroom/features.py OnsetDetector.update","silent_on":"strength when the median flux is zero","chose":"strength 1.0 when the threshold is 0 and flux is above min_flux"}
 {"kind":"gap","milestone":"M3","where":"ledroom/features.py band_levels, is_voice","silent_on":"window shape and band edge inclusion","chose":"np.hanning window for both; is_voice counts 300 to 3400 Hz inclusive"}
+{"kind":"gap","milestone":"M4","where":"doa.estimate_bearing","silent_on":"n_bins <= 0 (band outside spectrum) or a silent window (all-zero frames)","chose":"empty band: ValueError; all-zero frames give flat zero map, so theta -90 (argmax of zeros), sharpness 0, power 0"}
