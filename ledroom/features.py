@@ -136,6 +136,105 @@ class NoiseFloor:
         return self._value
 
 
+def spectral_flatness(x: np.ndarray, rate: int, lo_hz: float, hi_hz: float) -> float:
+    """Geometric over arithmetic mean of the Hann power spectrum between lo_hz and hi_hz.
+
+    About 0.56 for white noise (a single periodogram, not 1.0), about 0.3 for pink
+    noise, near 0 for tones and chords. Silence (no power) returns 0.0.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n = x.shape[0]
+    power = np.abs(np.fft.rfft(x * np.hanning(n))) ** 2
+    freqs = np.fft.rfftfreq(n, d=1.0 / rate)
+    p = power[(freqs >= lo_hz) & (freqs < hi_hz)]
+    mean = float(p.mean()) if p.size else 0.0
+    if mean < 1e-20:
+        return 0.0
+    return float(np.exp(np.mean(np.log(p + 1e-20))) / mean)
+
+
+class NoiseGate:
+    """Keeps room noise off the music bars. Sits between band_levels and the bars.
+
+    Per band it tracks a background (drops at once to a quieter level, rises at most
+    bg_rise_db_per_s) and outputs 0 for a band under margin_db above it. The
+    normalisation peak decays like Agc's but never sinks below background + min_span_db,
+    so steady noise cannot be stretched to full scale. Spectral flatness of the block
+    scales every bar toward 0: gain 1 up to flat_threshold, 0 at flat_threshold +
+    flat_ramp (white noise measures 0.51 to 0.63 on 1024 samples, music-like signals
+    under 0.1). Output is smoothed per bar with attack_s and release_s (one-pole).
+    """
+
+    def __init__(
+        self,
+        bands: int,
+        rate: int,
+        edges_hz,
+        margin_db: float = 6.0,
+        min_span_db: float = 20.0,
+        bg_rise_db_per_s: float = 1.0,
+        flat_threshold: float = 0.4,
+        flat_ramp: float = 0.1,
+        attack_s: float = 0.03,
+        release_s: float = 0.15,
+        bg_smooth_s: float = 0.5,
+        decay_db_per_s: float = 6.0,
+        range_db: float = 30.0,
+    ):
+        self._rate = rate
+        self._lo, self._hi = float(edges_hz[0]), float(edges_hz[-1])
+        self._margin = margin_db
+        self._span = min_span_db
+        self._rise = bg_rise_db_per_s
+        self._thr = flat_threshold
+        self._ramp = max(flat_ramp, 1e-9)
+        self._attack = attack_s
+        self._release = release_s
+        self._decay = decay_db_per_s
+        self._range = range_db
+        self._bg_tau = max(bg_smooth_s, 1e-9)
+        self._bg: np.ndarray | None = None
+        self._smooth: np.ndarray | None = None
+        self._peak = np.full(bands, -np.inf)
+        self._out = np.zeros(bands)
+        self.flatness = 0.0
+
+    def update(self, block: np.ndarray, levels_db: np.ndarray, dt: float) -> np.ndarray:
+        """block: the mono samples levels_db came from. Returns bars in 0..1."""
+        level = np.asarray(levels_db, dtype=float)
+        # The background follows a smoothed level: a narrow band of random noise
+        # swings several dB block to block, and its minimum would sit far below
+        # its typical level.
+        if self._bg is None or self._smooth is None:
+            self._smooth = level.copy()
+            self._bg = level.copy()
+        else:
+            self._smooth = self._smooth + (1.0 - np.exp(-dt / self._bg_tau)) * (
+                level - self._smooth
+            )
+            self._bg = np.where(
+                self._smooth < self._bg,
+                self._smooth,
+                np.minimum(self._smooth, self._bg + self._rise * dt),
+            )
+        self._peak = np.maximum(level, self._peak - self._decay * dt)
+        peak = np.maximum(self._peak, self._bg + self._span)
+        target = np.clip((level - (peak - self._range)) / self._range, 0.0, 1.0)
+        target = np.where(level < self._bg + self._margin, 0.0, target)
+        self.flatness = spectral_flatness(block, self._rate, self._lo, self._hi)
+        target = target * float(
+            np.clip((self._thr + self._ramp - self.flatness) / self._ramp, 0, 1)
+        )
+        tau = np.where(target > self._out, self._attack, self._release)
+        alpha = 1.0 - np.exp(-dt / np.maximum(tau, 1e-9))
+        self._out = self._out + alpha * (target - self._out)
+        return self._out.copy()
+
+    def onset_ok(self, block_db: float, floor_db: float) -> bool:
+        """False while the block is within margin_db of the overall floor or flat as noise."""
+        return block_db >= floor_db + self._margin and self.flatness <= self._thr
+
+
 def is_voice(x: np.ndarray, rate: int, floor_db: float, margin_db: float = 10.0) -> bool:
     """Crude voice activity: level at least margin_db above floor_db AND at least
     60% of the frame's power between 300 and 3400 Hz."""

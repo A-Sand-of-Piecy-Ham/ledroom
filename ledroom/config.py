@@ -83,6 +83,15 @@ class AudioConfig:
     doa_fmin_hz: float = 300.0
     doa_fmax_hz: float = 4000.0
     theta_step_deg: float = 1.0
+    # Noise gate for the music bars (features.NoiseGate); see its docstring.
+    gate_margin_db: float = 6.0
+    gate_min_span_db: float = 20.0
+    gate_bg_rise_db_per_s: float = 1.0
+    gate_flat_threshold: float = 0.4
+    gate_flat_ramp: float = 0.1
+    gate_attack_s: float = 0.03
+    gate_release_s: float = 0.15
+    gate_bg_smooth_s: float = 0.5
 
 
 @dataclass(frozen=True)

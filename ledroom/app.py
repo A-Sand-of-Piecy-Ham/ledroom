@@ -159,7 +159,21 @@ class App:
         self._mode = "music"
         self.set_mode(cfg.service.mode)
         bands = len(cfg.audio.band_edges_hz) - 1
-        self._agc = features.Agc(bands)
+        self._agc = features.Agc(bands)  # kept for callers; the bars go through the gate
+        a = cfg.audio
+        self._gate = features.NoiseGate(
+            bands,
+            a.rate,
+            a.band_edges_hz,
+            margin_db=a.gate_margin_db,
+            min_span_db=a.gate_min_span_db,
+            bg_rise_db_per_s=a.gate_bg_rise_db_per_s,
+            flat_threshold=a.gate_flat_threshold,
+            flat_ramp=a.gate_flat_ramp,
+            attack_s=a.gate_attack_s,
+            release_s=a.gate_release_s,
+            bg_smooth_s=a.gate_bg_smooth_s,
+        )
         self._onsets = features.OnsetDetector(cfg.audio.rate)
         self._floor = features.NoiseFloor()
         self._tracker = locate.Tracker()
@@ -210,10 +224,13 @@ class App:
         # Music features and the voice gate, from the first array's channel 0.
         first = next(iter(self.sources.values()))
         block = first.latest(cfg.audio.block)[:, 0]
-        levels = self._agc.update(
-            features.band_levels(block, cfg.audio.rate, cfg.audio.band_edges_hz), dt
-        )
+        band_db = features.band_levels(block, cfg.audio.rate, cfg.audio.band_edges_hz)
+        levels = self._gate.update(block, band_db, dt)
+        block_db = features.rms_dbfs(block)
+        floor_db = self._floor.update(block_db, dt)
         strength, fired = self._onsets.update(block, t)
+        if not self._gate.onset_ok(block_db, floor_db):
+            strength, fired = 0.0, False
         if fired:
             self._last_onset_t = t
         extra: dict = {"hal_t": hal_t}
@@ -223,7 +240,6 @@ class App:
             extra["pong_state"] = self._pong_tick(t, dt)  # M15
         if self.voice is not None:
             self._feed_voice(t)  # M14
-        floor_db = self._floor.update(features.rms_dbfs(block), dt)
         voice = features.is_voice(block, cfg.audio.rate, floor_db)
 
         # Bearings per array, only while someone is talking.
