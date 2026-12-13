@@ -101,6 +101,13 @@ class AudioConfig:
     # A bar's full scale sits at most this far below the loudest bar's recent peak,
     # so overtones show at their real level instead of at full brightness.
     gate_cross_band_db: float = 12.0
+    # A bar is full at its reference and dark this far below it. 12, not 30: on a
+    # recorded orchestra (Hall of the Mountain King, Musopen) 30 dB lit 79% of LEDs
+    # above half at all times, a static rainbow; 12 dB shows the notes.
+    gate_range_db: float = 12.0
+    # Music-bar brightness = level ** music_gamma before drawing (LED output is linear
+    # in duty cycle, so a linear level looks washed out). Status reports linear levels.
+    music_gamma: float = 2.0
     # An onset whose block is at least this flat is a clap: the white flash fires and the
     # music bars hold ~120 ms. Other onsets (beats, speech) do nothing. 0.45, not 0.35: on
     # 2026-12-13 an idle room read flatness_peak 0.32-0.37 on the Pi, so 0.35 passed room

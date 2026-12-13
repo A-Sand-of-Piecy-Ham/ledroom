@@ -211,6 +211,7 @@ class App:
             release_s=a.gate_release_s,
             bg_smooth_s=a.gate_bg_smooth_s,
             cross_band_db=a.gate_cross_band_db,
+            range_db=a.gate_range_db,
         )
         self._onsets = features.OnsetDetector(cfg.audio.rate, threshold=a.onset_threshold)
         self._peaks = peaks.PeakDetector(cfg.audio.rate, cfg.audio.block)
@@ -335,7 +336,9 @@ class App:
         position = None if est is None else (float(est[0]), float(est[1]))
 
         # Onset strength 0 here: the flash is its own layer, decaying over several frames.
-        base = render(mode, t, levels, 0.0, position, self._led_xy, **extra)
+        # The gamma shapes brightness only; status still reports the linear levels.
+        shown = np.asarray(levels, dtype=float) ** cfg.audio.music_gamma
+        base = render(mode, t, shown, 0.0, position, self._led_xy, **extra)
         layers: list[tuple[np.ndarray, float]] = [(base, 1.0)]
         if mode in ("music", "vu", "wave", "bloom"):
             env = _flash_envelope(self._flash_strength, self._last_onset_t, t)
