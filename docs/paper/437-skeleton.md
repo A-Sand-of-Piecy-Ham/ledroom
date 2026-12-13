@@ -39,11 +39,16 @@ Points to make, in your words:
 
 ## 2. Technical approach (25)
 
-- **Architecture figure (F1):** redraw the data flow in
-  `docs/DESIGN.md`: mic arrays → ring buffer → features + DoA per array →
-  bearing intersection + tracker → effects → current limiter → DDP → WLED.
-  An HTTP API runs beside it. Draw it yourself; slides and figures must
-  not be AI-made for 441, and the same caution is cheap here.
+- **Architecture figure (F1):** done as
+  [fig-architecture.svg](fig-architecture.svg) (PNG beside it): mic arrays →
+  ring buffer → features + DoA per array → bearing intersection + tracker →
+  effects → current limiter → DDP → WLED, with the HTTP API serving the
+  phone dashboard and the touch panel. Edit it as you like.
+- **Two control surfaces, one API:** the phone dashboard (`/`) and the
+  3.5" wall panel (`/touch`, Chromium kiosk on the Pi's SPI screen) are
+  both clients of the same stdlib HTTP API (`/api/mode`, `/api/hal`,
+  `/api/status`). Local and remote control without any server-side
+  difference is a clean IoT point.
 - **Audio features:** FFT bands, onset detection, spectral flatness (the
   clap detector).
 - **Direction of arrival:** SRP-PHAT over mic pairs, searched over
@@ -81,6 +86,7 @@ Points to make, in your words:
 | DSP | numpy only | Few dependencies on the Pi; tests run without hardware |
 | LED link | DDP over UDP 4048, one 900-byte packet per 300-LED frame, to WLED on an ESP32 (Gledopto) | One packet per frame; no WLED-side effects |
 | Control | stdlib HTTP API + phone dashboard | Remote status and mode control |
+| Wall panel | Inland 3.5" SPI touchscreen (ILI9486 + XPT2046), kernel DRM `ili9486` driver via the `piscreen` overlay, Chromium kiosk from labwc autostart | Local control without a phone; no vendor driver scripts |
 | Vision | OpenCV ArUco/ChArUco; libfreenect Kinect bridge (shared memory) | Calibration and depth |
 | Voice | Vosk small-en model | Offline, runs on the Pi |
 | Tests | ~496 tests on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
@@ -101,10 +107,25 @@ Points to make, in your words:
 | Camera LED calibration (optional) | Built: ArUco room survey + LED map | Became the base for localization |
 | Sound localization (stretch) | Built: SRP-PHAT on two arrays + intersection | Core feature now |
 | — | HAL voice sequence, phone dashboard, systemd service | Added |
+| — | Touchscreen wall panel for picking modes and games | Added |
 
 ## 4. Results (20)
 
 Measured (the source of each number is in brackets):
+
+- Real-time budget on the Pi 5 [live `/api/status`, 5 samples over 10 s;
+  `App.step` timed over 200 frames per mode with simulated talker audio,
+  2026-12-13]:
+  - the service holds 40.0 fps (target 40, i.e. 25 ms per frame);
+  - compute per frame, median / p95 / max in ms: music 4.8 / 14.6 / 17.9,
+    locate 3.5 / 7.3 / 9.3, both 4.5 / 10.2 / 12.3, wave 3.4 / 8.8 / 13.8;
+    every frame fits the 25 ms budget;
+  - CPU: ledroom 16% of one core, the Kinect bridge 30%; load average 0.5
+    on 4 cores.
+  - Latency from sound to frame, estimated, not measured: the onset is
+    seen in the first 64 ms analysis block (1024 samples) after it, then
+    up to one 25 ms frame plus about 5 ms of compute. WLED's own delay is
+    unknown; the 60 fps video test settles the total.
 
 - Lens calibration RMS reprojection: Kinect 0.25 px, PS3 Eye 0.32 px;
   HFOV 64.3° / 63.3° [`config/cameras/*.json` on the Pi].
@@ -131,9 +152,14 @@ Still to measure (each about 10 min; pick 1–2):
 
 - **DoA on hardware:** clap at 5 known bearings (−60, −30, 0, 30, 60°)
   per array, 5 claps each, and report the mean absolute error and
-  sharpness. Run `ledroom doa` on the Pi and read the bearing.
-- **Localization:** stand at 3 surveyed spots and report the
-  position-fix error in cm.
+  sharpness. From the PC or the Pi, with the service running:
+  `scripts/doa-trial bearing --array kinect`, then `--array eye`. It
+  prompts for each angle (counter-clockwise from the array's facing
+  direction), listens 6 s, and prints the table; raw samples go to
+  `doa_trials.csv`.
+- **Localization:** stand at 3 known spots and report the position-fix
+  error in cm: `scripts/doa-trial position --at 1.0,1.5 --at 2.0,2.5
+  --at 3.0,1.0` (room metres as in room.toml).
 - **Latency:** clap to LED change, filmed at 60 fps (frames ÷ 60).
 
 What went wrong / lessons (pick what you want to say):
@@ -164,7 +190,8 @@ reviewed). The course asks for openness about original contribution.
 4. 4:00–5:30: **locate mode**: walk the room clapping or talking; the
    lit segment follows. Show the phone dashboard's bearing and position
    at the same time.
-5. 5:30–6:30: the phone dashboard: switching modes, status.
+5. 5:30–6:30: the phone dashboard and the wall panel: tap a mode on the
+   touchscreen, show the strip change and the phone follow.
 6. 6:30–7:30: voice trigger → HAL sequence (if wired by then).
 7. 7:30–8:45: calibration: a marker photo, the survey output, the LED
    map image, and the measured numbers on one slide.

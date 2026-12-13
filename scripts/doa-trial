@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Measure direction-of-arrival and position error on the live system, for the paper.
+
+Reads the running service's GET /api/status (stdlib only, so it runs on the Pi or the
+PC) while you make sounds at known places, and writes one CSV row per accepted sample
+plus a summary table.
+
+    scripts/doa-trial bearing --array kinect --angles -60 -30 0 30 60
+        For each angle: stand at that angle from the array's facing direction (0 is
+        straight ahead, positive is counter-clockwise seen from above, the same sense
+        as facing_deg), press Enter, clap or talk for --seconds. Prints the median
+        array-local bearing, its error, the spread and how many samples passed the
+        sharpness gate.
+
+    scripts/doa-trial position --at 1.0,2.0 --at 2.5,1.0
+        For each point (room metres, as in room.toml): stand there, press Enter, make
+        sound. Prints the median tracked position and its distance from the point.
+
+Bearings in /api/status are world bearings in degrees (counter-clockwise from +x).
+This script reports world - facing_deg, wrapped to [-180, 180): the offset from the
+array's facing direction, counter-clockwise positive. That is -theta in locate.py's
+array frame (world = facing - theta), so the sign is flipped from doa.py's theta.
+The service must be in a mode that runs DoA (locate or both): this script sets
+--mode first unless --mode "" is given.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import statistics
+import sys
+import time
+import urllib.request
+
+
+def get(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=2) as r:
+        return json.load(r)
+
+
+def post_mode(base: str, mode: str) -> None:
+    req = urllib.request.Request(
+        base + "/api/mode", data=json.dumps({"mode": mode}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    urllib.request.urlopen(req, timeout=2).read()
+
+
+def wrap(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def sample(base: str, seconds: float, period: float = 0.025):
+    """Yield (t, status) for every poll in the next `seconds`."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        yield time.time(), get(base + "/api/status")
+        time.sleep(period)
+
+
+def bearing_trials(args, base: str, writer) -> list[tuple]:
+    cfg = get(base + "/api/config")
+    arr = {a["name"]: a for a in cfg["arrays"]}
+    if args.array not in arr:
+        sys.exit(f"unknown array {args.array!r}; have {sorted(arr)}")
+    facing = arr[args.array]["facing_deg"]
+    rows = []
+    for true in args.angles:
+        input(f"\n[{args.array}] stand at {true:+.0f} deg, then press Enter and make sound "
+              f"for {args.seconds:.0f} s ")
+        got = []
+        for t, s in sample(base, args.seconds):
+            world, sharp = s["bearings"].get(args.array), s["sharpness"].get(args.array)
+            if world is None or sharp is None or sharp < args.min_sharpness:
+                continue
+            theta = wrap(world - facing)
+            got.append((theta, sharp))
+            writer.writerow(["bearing", args.array, true, "", f"{t:.3f}", f"{theta:.2f}", "",
+                             f"{sharp:.3f}"])
+        if not got:
+            print("  no sample passed the sharpness gate: louder, or check the mode")
+            rows.append((true, None, None, None, 0, None))
+            continue
+        thetas = [g[0] for g in got]
+        med = statistics.median(thetas)
+        spread = statistics.median(abs(x - med) for x in thetas)  # MAD
+        sharp = statistics.median(g[1] for g in got)
+        rows.append((true, med, wrap(med - true), spread, len(got), sharp))
+        print(f"  median {med:+.1f} deg, error {wrap(med - true):+.1f}, MAD {spread:.1f}, "
+              f"n={len(got)}, sharpness {sharp:.2f}")
+    print(f"\n{'true':>6} {'median':>7} {'error':>6} {'MAD':>5} {'n':>4} {'sharp':>5}")
+    for true, med, err, spread, n, sharp in rows:
+        if med is None:
+            print(f"{true:+6.0f} {'-':>7} {'-':>6} {'-':>5} {0:4d} {'-':>5}")
+        else:
+            print(f"{true:+6.0f} {med:+7.1f} {err:+6.1f} {spread:5.1f} {n:4d} {sharp:5.2f}")
+    errs = [abs(r[2]) for r in rows if r[2] is not None]
+    if errs:
+        print(f"mean |error| {statistics.fmean(errs):.1f} deg over {len(errs)} angles")
+    return rows
+
+
+def position_trials(args, base: str, writer) -> None:
+    out = []
+    for spec in args.at:
+        x, y = (float(v) for v in spec.split(","))
+        input(f"\nstand at ({x:.2f}, {y:.2f}) m, then press Enter and make sound "
+              f"for {args.seconds:.0f} s ")
+        got = []
+        for t, s in sample(base, args.seconds):
+            p = s.get("position")
+            if p is None:
+                continue
+            got.append(p)
+            writer.writerow(["position", "", "", f"{x},{y}", f"{t:.3f}", "",
+                             f"{p[0]:.3f},{p[1]:.3f}", ""])
+        if not got:
+            print("  no position fix: both arrays need a sharp bearing at once")
+            out.append((x, y, None, None, 0))
+            continue
+        mx = statistics.median(p[0] for p in got)
+        my = statistics.median(p[1] for p in got)
+        d = ((mx - x) ** 2 + (my - y) ** 2) ** 0.5
+        out.append((x, y, (mx, my), d, len(got)))
+        print(f"  median ({mx:.2f}, {my:.2f}) m, error {d * 100:.0f} cm, n={len(got)}")
+    print(f"\n{'true':>12} {'median':>12} {'err cm':>7} {'n':>4}")
+    for x, y, m, d, n in out:
+        mm = "-" if m is None else f"{m[0]:.2f},{m[1]:.2f}"
+        dd = "-" if d is None else f"{d * 100:.0f}"
+        print(f"{x:5.2f},{y:5.2f} {mm:>12} {dd:>7} {n:4d}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--url", default="http://smallpi:8437", help="the service's API base")
+    p.add_argument("--seconds", type=float, default=6.0, help="listening time per trial")
+    p.add_argument("--min-sharpness", type=float, default=0.15,
+                   help="drop samples below this coherence (room.toml's min_sharpness)")
+    p.add_argument("--mode", default="locate", help='mode to set first; "" leaves it')
+    p.add_argument("--csv", default="doa_trials.csv", help="append raw samples here")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("bearing")
+    b.add_argument("--array", required=True)
+    b.add_argument("--angles", type=float, nargs="+", default=[-60, -30, 0, 30, 60])
+    q = sub.add_parser("position")
+    q.add_argument("--at", action="append", required=True, help="x,y in metres; repeat")
+    args = p.parse_args()
+
+    base = args.url.rstrip("/")
+    if args.mode:
+        post_mode(base, args.mode)
+    with open(args.csv, "a", newline="") as f:
+        w = csv.writer(f)
+        if f.tell() == 0:
+            w.writerow(["kind", "array", "true_deg", "true_xy", "time", "theta_deg",
+                        "xy", "sharpness"])
+        if args.cmd == "bearing":
+            bearing_trials(args, base, w)
+        else:
+            position_trials(args, base, w)
+    print(f"raw samples appended to {args.csv}")
+
+
+if __name__ == "__main__":
+    main()
