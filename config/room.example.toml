@@ -13,6 +13,7 @@
 
 [leds]
 host = "wled.local"   # the WLED controller's name or IP
+# mac = "20:9b:a9:8c:c5:1c"   # optional: find the controller by MAC at startup (DHCP-proof)
 port = 4048
 count = 300
 # Polyline the strip is laid along; LED 0 at the first point. Here: along the

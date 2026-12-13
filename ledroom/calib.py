@@ -245,7 +245,9 @@ def capture_track(
 
     n = cfg.leds.count
     dark = np.zeros((n, 3), np.uint8)
-    sender = DdpSender(cfg.leds.host, cfg.leds.port)
+    from .netfind import led_host
+
+    sender = DdpSender(led_host(cfg), cfg.leds.port)
     cap = None
     try:
         try:
