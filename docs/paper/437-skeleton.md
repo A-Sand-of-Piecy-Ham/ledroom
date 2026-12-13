@@ -85,12 +85,22 @@ Points to make, in your words:
 | Audio I/O | ALSA via sounddevice, 16 kHz, devices matched by name (card numbers move between boots) | Native rate of both arrays |
 | DSP | numpy only | Few dependencies on the Pi; tests run without hardware |
 | LED link | DDP over UDP 4048, one 900-byte packet per 300-LED frame, to WLED on an ESP32 (Gledopto) | One packet per frame; no WLED-side effects |
+| Finding the controller | `leds.mac` in room.toml; at startup the Pi reads its ARP (neighbor) table for that MAC, and if it is missing sends one UDP packet to every address in the /24 so the kernel ARPs each, then reads the table again (`ledroom/netfind.py`) | The room network is DHCP with no reservation, so the WLED's IP changes when it rejoins; its MAC does not |
 | Control | stdlib HTTP API + phone dashboard | Remote status and mode control |
 | Wall panel | Inland 3.5" SPI touchscreen (ILI9486 + XPT2046), kernel DRM `ili9486` driver via the `piscreen` overlay, Chromium kiosk from labwc autostart | Local control without a phone; no vendor driver scripts |
 | Vision | OpenCV ArUco/ChArUco; libfreenect Kinect bridge (shared memory) | Calibration and depth |
 | Voice | Vosk small-en model | Offline, runs on the Pi |
 | Tests | ~496 tests on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
 
+- Networking (course material: ARP, DHCP, the link layer below IP): we
+  could not set a DHCP reservation, so the WLED moved (.252, then .4).
+  We find it by MAC through ARP rather than by IP. ARP runs at the link
+  layer, below the Pi's iptables firewall, and that mattered: the room LAN
+  (100.71.20.0/24) sits inside Tailscale's CGNAT range 100.64.0.0/10, so
+  Tailscale's `ts-input` chain dropped every IP reply from the LAN (HTTP
+  and ping to the WLED both failed), while ARP replies and our outbound
+  DDP were unaffected. Tested: with the ARP table flushed and a wrong
+  `host` in the config, the lookup found the controller at .4.
 - Build process (counts as skill-building): a strong model wrote the
   frame (contracts, stubs, tests); weaker models filled in milestones
   M1–M14 against those checks; you reviewed at checkpoints.
