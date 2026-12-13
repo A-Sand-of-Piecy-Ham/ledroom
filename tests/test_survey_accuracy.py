@@ -534,3 +534,37 @@ def test_coverage_counts_views_spread_and_flags_weak_markers():
     assert rows[0].keyframes == res.n_keyframes[0] and rows[0].spread_deg > 0
     text = "\n".join(survey.format_report(res))
     assert "need more views" in text and "17" in text.split("need more views")[1]
+
+
+# --- D. soft constraints --------------------------------------------------------------------
+
+
+def test_soft_constraints_absorb_a_wrong_given_value_and_report_it():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = ts.make_frames(5, per_cam=12)
+    # find a marker with a given (fixed) coordinate and make the given value 2 cm wrong
+    i, a = next(
+        (i, a)
+        for i, ms in spec.markers.items()
+        for a, c in enumerate(ms.coords)
+        if not c.free and c.shared is None
+    )
+    ms = spec.markers[i]
+    wrong = [*ms.coords]
+    wrong[a] = survey.Coord(value=ms.coords[a].value + 0.02)
+    spec.markers[i] = survey.replace(ms, coords=tuple(wrong))
+    hard = survey.solve_survey(spec, ts.CAMS, frames)
+    soft = survey.solve_survey(spec, ts.CAMS, frames, soft=True)
+    assert soft.rms_all_px < hard.rms_all_px
+    row = next(c for c in soft.constraints if c.marker == i and c.axis == "xyz"[a])
+    assert row.kind == "fixed" and row.residual_m < -0.003  # moved toward the truth
+    assert not hard.constraints
+    assert "soft constraints" in "\n".join(survey.format_report(soft))
+
+
+def test_soft_sigma_overrides_parse(tmp_path):
+    text = ts.EXAMPLE.read_text().replace("id = 3\n", "id = 3\nsigma_m = 0.002\n", 1)
+    path = tmp_path / "s.toml"
+    path.write_text("soft_sigma_m = 0.01\n" + text)
+    spec = survey.load_survey(path)
+    assert spec.soft_sigma_m == 0.01 and spec.markers[3].sigma_m == 0.002

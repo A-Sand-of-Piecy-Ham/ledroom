@@ -220,6 +220,10 @@ class MarkerSpec:
     yaw_deg: float
     coords: tuple[Coord, Coord, Coord]
     size_m: float | None = None  # measured side of this marker; None = the survey's size_m
+    sigma_m: float | None = None  # soft-constraint sigma of this marker's given coordinates
+
+
+SOFT_SIGMA_M = 0.005  # default sigma of a given coordinate or shared-value tie when soft, m
 
 
 @dataclass
@@ -229,6 +233,7 @@ class SurveySpec:
     shared: dict[str, float]  # shared unknowns with a starting guess
     markers: dict[int, MarkerSpec]
     rulers: list[Ruler] = field(default_factory=list)
+    soft_sigma_m: float = SOFT_SIGMA_M  # survey.toml top-level soft_sigma_m
 
     def side(self, marker_id: int) -> float:
         """Side of a printed room marker: its own ``size_m`` if measured, else the default."""
@@ -288,6 +293,7 @@ def load_survey(path: Path | str) -> SurveySpec:
             float(m.get("yaw_deg", 0.0)),
             tuple(coords),
             float(m["size_m"]) if "size_m" in m else None,
+            float(m["sigma_m"]) if "sigma_m" in m else None,
         )
     rulers = []
     for r in data.get("ruler", []):
@@ -313,6 +319,7 @@ def load_survey(path: Path | str) -> SurveySpec:
         shared,
         markers,
         rulers,
+        float(data.get("soft_sigma_m", SOFT_SIGMA_M)),
     )
 
 
@@ -432,6 +439,18 @@ class SurveyResult:
     n_keyframes: dict[int, int] = field(default_factory=dict)  # marker id -> keyframes using it
     weak: list[int] = field(default_factory=list)  # marker ids seen in a single keyframe
     variance_factor: float = 1.0  # covariance was scaled by this (chi2 / dof, at least 1)
+    constraints: list[ConstraintRow] = field(default_factory=list)  # soft solves only
+
+
+@dataclass(frozen=True)
+class ConstraintRow:
+    """How far the solve moved one soft-constrained coordinate from what was given."""
+
+    marker: int
+    axis: str  # "x", "y" or "z"
+    kind: str  # "fixed" (given coordinate) or "shared" (offset from the shared value)
+    residual_m: float  # solved minus given (fixed) or own offset (shared)
+    sigma_m: float  # the prior's sigma
 
 
 @dataclass(frozen=True)
@@ -686,9 +705,13 @@ def _initial_guess(spec, cams, frames, pix_u):
 class _Problem:
     """Index bookkeeping, residuals and Jacobian of the survey."""
 
-    def __init__(self, spec, cams, frames, pix_u, depth, init, px_sigma, depth_bias=False):
+    def __init__(
+        self, spec, cams, frames, pix_u, depth, init, px_sigma, depth_bias=False, soft=False
+    ):
         Rcw, phi0, cen0, camc, shared0 = init
         self.spec, self.px_sigma = spec, px_sigma
+        # soft constraints: (param index, prior centre, sigma, marker id, axis)
+        self.soft_rows: list[tuple[int, float, float, int, int]] = []
         self.fids = sorted(Rcw)  # frames in the problem
         fpos = {f: k for k, f in enumerate(self.fids)}
         self.mids = sorted({i for f in self.fids for i in pix_u[f] if i in cen0})
@@ -722,10 +745,23 @@ class _Problem:
                     p0.append(float(cen0[i][a]))
                     npar += 1
                 elif c.shared is None:
-                    self.c_const[k, a] = c.value
+                    if soft:  # a free coordinate pulled to the given value
+                        self.c_free[k, a] = npar
+                        self.soft_rows.append(
+                            (npar, c.value, ms.sigma_m or spec.soft_sigma_m, i, a)
+                        )
+                        p0.append(c.value)
+                        npar += 1
+                    else:
+                        self.c_const[k, a] = c.value
                 else:
                     self.c_const[k, a] = c.value
                     self.c_sidx[k, a] = 6 * F + self.snames.index(c.shared)
+                    if soft:  # shared value plus a small own offset, pulled to 0
+                        self.c_free[k, a] = npar
+                        self.soft_rows.append((npar, 0.0, ms.sigma_m or spec.soft_sigma_m, i, a))
+                        p0.append(0.0)
+                        npar += 1
             self.phi_idx[k] = npar
             p0.append(float(phi0.get(i, 0.0)))
             npar += 1
@@ -784,6 +820,8 @@ class _Problem:
         self.pc = np.zeros(npar)
         if self.s_idx >= 0:
             self.pc[self.s_idx] = 1.0
+        for idx, centre, _, _, _ in self.soft_rows:
+            self.pc[idx] = centre
 
     # -- model --
     def corners_world(self, p, mk):
@@ -846,6 +884,8 @@ class _Problem:
         if self.s_idx >= 0:  # weak: the data fix the depth bias, this only stops a runaway
             w[self.s_idx] = 1.0 / DEPTH_SCALE_PRIOR**2
             w[self.b_idx] = 1.0 / DEPTH_OFFSET_PRIOR_M**2
+        for idx, _, sig, _, _ in self.soft_rows:
+            w[idx] = 1.0 / sig**2
         return w, w * (p - self.pc)
 
     def cost(self, p, r):
@@ -940,8 +980,15 @@ def _solve_once(
     max_iter: int = 60,
     use_depth: bool = True,
     depth_bias: bool = False,
+    soft: bool = False,
 ) -> SurveyResult:
     """Solve the markers named in ``spec`` from ``frames``. See the module doc.
+
+    ``soft`` turns every given coordinate (a wall, floor or ceiling plane) and every shared-value
+    tie into a Gaussian prior with the marker's ``sigma_m`` or ``spec.soft_sigma_m`` (5 mm),
+    so a taped marker that is really 3 mm off its plane is not forced onto it; the residuals
+    are in ``SurveyResult.constraints``. Off by default like ``depth_bias`` (the frozen tests
+    assume hard constraints); the tools switch it on.
 
     ``depth_bias`` adds two unknowns, a scale s and an offset b, so that a measured depth d
     counts as s * d + b (registered Kinect depth is not guaranteed unbiased). Off by default:
@@ -962,7 +1009,7 @@ def _solve_once(
         any(np.any(v > 0) for v in d.values()) for d in depth if d
     )  # at least one positive depth reading
     bias = depth_bias and has_depth
-    prob = _Problem(spec, cameras, frames, pix_u, depth, init, px_sigma, bias)
+    prob = _Problem(spec, cameras, frames, pix_u, depth, init, px_sigma, bias, soft)
     p = prob.p0.copy()
     all_idx = np.arange(prob.n_obs)
     r = prob.resid(p, all_idx)
@@ -1092,6 +1139,16 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
         obs_chi2=obs_chi2,
         n_keyframes=n_kf,
         variance_factor=vfac,
+        constraints=[
+            ConstraintRow(
+                i,
+                "xyz"[a],
+                "shared" if spec.markers[i].coords[a].shared else "fixed",
+                float(p[idx] - prob.pc[idx]),
+                sig,
+            )
+            for idx, _, sig, i, a in prob.soft_rows
+        ],
     )
 
 
@@ -1232,6 +1289,18 @@ def format_report(result: SurveyResult) -> list[str]:
             f"  sigmas scaled by sqrt({result.variance_factor:.2f}): the residuals are larger "
             "than the assumed noise"
         )
+    if result.constraints:
+        worst = sorted(result.constraints, key=lambda c: -abs(c.residual_m) / c.sigma_m)
+        far = sum(abs(c.residual_m) > 2 * c.sigma_m for c in worst)
+        lines.append(
+            f"  soft constraints: {len(worst)} priors, {far} moved over 2 sigma; "
+            "largest residuals (mm, solved - given):"
+        )
+        for c in worst[:6]:
+            lines.append(
+                f"    id {c.marker:2d} {c.axis} {c.kind:6s} {c.residual_m * 1000:+6.1f} "
+                f"(sigma {c.sigma_m * 1000:.0f})"
+            )
     lines += format_coverage(coverage(result))
     lines += _depth_lines(result) + _check_lines(result)
     return lines
@@ -1727,11 +1796,19 @@ def resolve(
     if len(frames) < 2:
         return notes + ["too few keyframes to solve"], None
     result = solve_survey(
-        spec, cams, frames, use_depth=use_depth, depth_bias=use_depth, outlier_rounds=3
+        spec,
+        cams,
+        frames,
+        use_depth=use_depth,
+        depth_bias=use_depth,
+        soft=True,
+        outlier_rounds=3,
     )
     lines = notes + format_report(result)
     if cv_folds:
-        cv = cross_validate(spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth)
+        cv = cross_validate(
+            spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth, soft=True
+        )
         lines += format_cv(cv)
     if bootstrap:
         lines += format_bootstrap(
@@ -1743,6 +1820,7 @@ def resolve(
                 base=result,
                 use_depth=use_depth,
                 depth_bias=use_depth,
+                soft=True,
             )
         )
     return lines, result

@@ -541,13 +541,13 @@ class SurveyMode(Mode):
         try:
             frames = list(self.frames)
             self.last = survey.solve_survey(
-                self.spec, self.cams, frames, depth_bias=True, outlier_rounds=3
+                self.spec, self.cams, frames, depth_bias=True, soft=True, outlier_rounds=3
             )
             self.report = survey.format_report(self.last)
             if final and getattr(self.args, "cv", 0):
                 k = min(self.args.cv, len(frames))
                 cv = survey.cross_validate(
-                    self.spec, self.cams, frames, k, depth_bias=True
+                    self.spec, self.cams, frames, k, depth_bias=True, soft=True
                 )
                 self.report += survey.format_cv(cv)
             print("\n".join(self.report), flush=True)
