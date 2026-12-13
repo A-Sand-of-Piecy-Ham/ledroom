@@ -39,6 +39,9 @@ from ledroom.camcal import Marker, marker_axes
 
 HUBER = 1.5  # Huber threshold, in units of sigma
 ROLL_SIGMA_DEG = 2.0  # prior on a wall marker's in-plane roll ("upright, give or take")
+# prior on a wall line's turn off square: rooms are out of square by a degree or so (the
+# owner's room: both y = 0 corners visibly over 90 deg, 2026-12-13)
+WALL_SKEW_PRIOR_DEG = 2.0
 PX_SIGMA = 0.5  # reprojection residual scale, px
 # Priors keep the bias from soaking up pose error when the depth is unbiased (synthetic seeds
 # 5-7: position error 2.4 cm with 0.2/0.2, back to the unbiased level with these). A Kinect v1
@@ -464,6 +467,9 @@ class SurveyResult:
     registration_sigma_px: tuple[float, float] | None = None
     intrinsics: dict[str, dict[str, tuple[float, float]]] = field(default_factory=dict)
     # camera -> {"fx": (value, sigma), "fy", "cx", "cy", "k1", "k2"}, refined solves only
+    walls: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # wall line ("y=0", "x=MAX_X", ...) -> (degrees it turns off square, sigma); x=0 is the
+    # reference and not listed. A y line turns CCW for +, an x line CW (see _Problem).
 
 
 @dataclass(frozen=True)
@@ -742,6 +748,7 @@ class _Problem:
         soft=False,
         register=False,
         refine=False,
+        walls=True,
     ):
         Rcw, phi0, cen0, camc, shared0 = init
         self.spec, self.px_sigma = spec, px_sigma
@@ -802,6 +809,34 @@ class _Problem:
             p0.append(float(phi0.get(i, 0.0)))
             npar += 1
             self.roll_prior[k] = ms.kind == "wall"
+        # Wall lines. A given x or y is a distance from a wall line keyed (axis, shared name):
+        # (0, None) is the x = 0 wall, (1, "MAX_Y") the y = MAX_Y wall. Rooms are seldom
+        # square, so every line but x = 0 (which fixes the frame's rotation) gets a slope k:
+        # on an x line x = given + k * y (pivot y = 0), on a y line y = given + k * x
+        # (pivot x = 0). MAX_X is then the high-x wall's x at y = 0, MAX_Y the far wall's y at
+        # x = 0. A wall marker turns with its own wall. The prior keeps k near square.
+        self.line_param: dict[tuple[int, str | None], int] = {}
+        self.c_line = -np.ones((M, 2), int)  # slope param of a given x / y; -1 = square
+        self.own_line = -np.ones(M, int)  # slope param of a wall marker's own wall
+        self.own_axis = np.zeros(M, int)
+        for i in self.mids if walls else []:
+            ms, k = spec.markers[i], mpos[i]
+            for a in (0, 1):
+                c = ms.coords[a]
+                key = (a, c.shared)
+                if key == (0, None) or (c.free and not c.check):
+                    continue
+                if key not in self.line_param:
+                    self.line_param[key] = npar
+                    p0.append(0.0)
+                    self.extra_prior.append((npar, math.tan(math.radians(WALL_SKEW_PRIOR_DEG))))
+                    npar += 1
+                if not c.free:
+                    self.c_line[k, a] = self.line_param[key]
+            if ms.kind == "wall":
+                axis = 0 if abs(math.cos(math.radians(ms.yaw_deg))) > 0.5 else 1
+                self.own_axis[k] = axis
+                self.own_line[k] = self.c_line[k, axis]
         self.s_idx = self.b_idx = -1  # depth scale and offset: corrected = s * measured + b
         if depth_bias:
             self.s_idx, self.b_idx = npar, npar + 1
@@ -877,6 +912,11 @@ class _Problem:
                 if self.c_free[k, a] >= 0:
                     self.aff[self.c_free[k, a]] = by_m[k]
             self.aff[self.phi_idx[k]] = by_m[k]
+        for j in self.line_param.values():
+            users = np.flatnonzero((self.c_line == j).any(axis=1) | (self.own_line == j))
+            self.aff[j] = (
+                np.concatenate([by_m[k] for k in users]) if len(users) else np.zeros(0, int)
+            )
         if self.s_idx >= 0:
             with_depth = np.flatnonzero((self.o_dep > 0).any(axis=1))
             self.aff[self.s_idx] = self.aff[self.b_idx] = with_depth
@@ -905,6 +945,25 @@ class _Problem:
         c, s = np.cos(ph)[:, None], np.sin(ph)[:, None]
         right = self.right0[mk] * c + self.nxr0[mk] * s
         up = self.up0[mk] * c + self.nxu0[mk] * s
+        if self.line_param:  # a wall marker turns with its wall, about z
+            al = self.wall_turn(p)[mk]
+            ca, sa = np.cos(al)[:, None], np.sin(al)[:, None]
+            right = np.stack(
+                [
+                    right[:, 0] * ca[:, 0] - right[:, 1] * sa[:, 0],
+                    right[:, 0] * sa[:, 0] + right[:, 1] * ca[:, 0],
+                    right[:, 2],
+                ],
+                axis=1,
+            )
+            up = np.stack(
+                [
+                    up[:, 0] * ca[:, 0] - up[:, 1] * sa[:, 0],
+                    up[:, 0] * sa[:, 0] + up[:, 1] * ca[:, 0],
+                    up[:, 2],
+                ],
+                axis=1,
+            )
         h = self.half[mk][:, None, None]
         return cen[:, None, :] + h * (
             _LX[None, :, None] * right[:, None, :] + _LY[None, :, None] * up[:, None, :]
@@ -913,7 +972,26 @@ class _Problem:
     def centres(self, p):
         sidx = np.maximum(self.c_sidx, 0)
         c = self.c_const + np.where(self.c_sidx >= 0, p[sidx], 0.0)
-        return c + np.where(self.c_free >= 0, p[np.maximum(self.c_free, 0)], 0.0)
+        c = c + np.where(self.c_free >= 0, p[np.maximum(self.c_free, 0)], 0.0)
+        if not self.line_param:
+            return c
+        # given x on an x line: x = gx + kx * y; given y on a y line: y = gy + ky * x;
+        # both given is the corner of two lines (k = 0 where that coordinate is not given)
+        kx = np.where(self.c_line[:, 0] >= 0, p[np.maximum(self.c_line[:, 0], 0)], 0.0)
+        ky = np.where(self.c_line[:, 1] >= 0, p[np.maximum(self.c_line[:, 1], 0)], 0.0)
+        x, y = c[:, 0].copy(), c[:, 1].copy()
+        det = 1.0 - kx * ky
+        c[:, 0] = (x + kx * y) / det
+        c[:, 1] = (y + ky * x) / det
+        return c
+
+    def wall_turn(self, p):
+        """(M,) radians each wall marker turns about z with its own wall (0 = as stated).
+
+        A y line y = g + k x turns by +atan k; an x line x = g + k y by -atan k.
+        """
+        k = np.where(self.own_line >= 0, p[np.maximum(self.own_line, 0)], 0.0)
+        return np.where(self.own_axis == 1, np.arctan(k), -np.arctan(k))
 
     def resid(self, p, idx):
         """(len(idx), 12) normalised residuals: 8 reprojection, 4 depth."""
@@ -1191,12 +1269,19 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
     markers, rms, sigma, cov_xy = {}, {}, {}, {}
     rr = r.reshape(-1, 4, 3)
     px_err = np.hypot(rr[..., 0], rr[..., 1]) * prob.o_sig  # px, per corner
+    turn = np.degrees(prob.wall_turn(p))
+    lines = list(prob.line_param.values())
     for k, i in enumerate(prob.mids):
         ms = spec.markers[i]
         phi = float(p[prob.phi_idx[k]])
         if ms.kind == "wall":
             mk = Marker(
-                i, tuple(map(float, cen[k])), "wall", ms.yaw_deg, math.degrees(phi), ms.size_m
+                i,
+                tuple(map(float, cen[k])),
+                "wall",
+                (ms.yaw_deg + float(turn[k])) % 360.0,
+                math.degrees(phi),
+                ms.size_m,
             )
         else:
             yaw = phi if ms.kind == "floor" else -phi
@@ -1206,12 +1291,12 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
         markers[i] = mk
         sel = prob.o_m == k
         rms[i] = float(np.sqrt(np.mean(px_err[sel] ** 2)))
-        Mc = np.zeros((3, prob.npar))
-        for a in range(3):
-            if prob.c_free[k, a] >= 0:
-                Mc[a, prob.c_free[k, a]] = 1.0
-            if prob.c_sidx[k, a] >= 0:
-                Mc[a, prob.c_sidx[k, a]] = 1.0
+        Mc = np.zeros((3, prob.npar))  # d centre / d parameters (wall slopes make it non-unit)
+        touch = {int(j) for j in (*prob.c_free[k], *prob.c_sidx[k]) if j >= 0} | set(lines)
+        for j in touch:
+            q = p.copy()
+            q[j] += 1e-6
+            Mc[:, j] = (prob.centres(q)[k] - cen[k]) / 1e-6
         C = Mc @ cov @ Mc.T
         sigma[i] = tuple(float(math.sqrt(max(C[a, a], 0.0))) for a in range(3))
         cov_xy[i] = C[:2, :2]
@@ -1272,6 +1357,13 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
                 for j, key in enumerate(("fx", "fy", "cx", "cy", "k1", "k2"))
             }
             for name, j0 in prob.intr_idx.items()
+        },
+        walls={
+            _line_name(key): (
+                math.degrees(math.atan(p[j])),
+                math.degrees(math.sqrt(max(cov[j, j], 0.0)) / (1.0 + p[j] ** 2)),
+            )
+            for key, j in prob.line_param.items()
         },
         constraints=[
             ConstraintRow(
@@ -1340,6 +1432,10 @@ def _check_rows(spec, prob, p, cov) -> list[CheckRow]:
                 j = 6 * prob.F + prob.snames.index(c.shared)
                 v[j] -= 1.0
                 given += p[j]
+            j = prob.line_param.get((a, c.shared))
+            if j is not None and a < 2:  # a distance from a skewed wall: the line at this point
+                given += p[j] * cen[k, 1 - a]
+                v[j] -= cen[k, 1 - a]
             rows.append(
                 CheckRow(i, "xyz"[a], float(cen[k, a]), float(given), float(np.sqrt(v @ cov @ v)))
             )
@@ -1380,6 +1476,30 @@ def _ruler_rows(spec, prob, p, cov) -> list[RulerRow]:
 # --- output ---------------------------------------------------------------------------
 
 
+def _line_name(key: tuple[int, str | None]) -> str:
+    """("y=0", "x=MAX_X", ...) for a wall line key (axis, shared name)."""
+    return f"{'xy'[key[0]]}={key[1] or 0}"
+
+
+def _corner_angles(walls: dict[str, tuple[float, float]]) -> dict[str, float]:
+    """Interior angles of the room's four corners from the fitted wall turns, degrees.
+
+    Each line's direction: a y line at its turn, an x line at 90 minus its turn (x = 0 at 90).
+    Empty unless all three of y=0, x=MAX_X and y=MAX_Y were fitted.
+    """
+    need = ("y=0", "x=MAX_X", "y=MAX_Y")
+    if not all(n in walls for n in need):
+        return {}
+    ty0, txm, tym = walls["y=0"][0], 90.0 - walls["x=MAX_X"][0], walls["y=MAX_Y"][0]
+    tx0 = 90.0
+    return {
+        "(0,0)": tx0 - ty0,
+        "(MAX_X,0)": 180.0 + ty0 - txm,
+        "(MAX_X,MAX_Y)": txm - tym,
+        "(0,MAX_Y)": 180.0 + tym - tx0,
+    }
+
+
 def format_report(result: SurveyResult) -> list[str]:
     """Plain text lines: shared values, then one line per marker with residual and sigma."""
     lines = [
@@ -1390,6 +1510,13 @@ def format_report(result: SurveyResult) -> list[str]:
         flag = "  UNDETERMINED" if result.shared_sigma[n] > 0.5 else ""
         lines.append(
             f"  {n} = {v:.3f} m (+-{min(result.shared_sigma[n], 99.0) * 100:.1f} cm){flag}"
+        )
+    for n, (deg, sd) in result.walls.items():
+        lines.append(f"  wall {n}: {deg:+.2f} deg off square (+-{sd:.2f}), x=0 the reference")
+    corners = _corner_angles(result.walls)
+    if corners:
+        lines.append(
+            "  corner angles: " + ", ".join(f"{c} {a:.1f}" for c, a in corners.items()) + " deg"
         )
     for i, m in sorted(result.markers.items()):
         s = result.sigma_m[i]
