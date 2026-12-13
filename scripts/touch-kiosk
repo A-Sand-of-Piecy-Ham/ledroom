@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Show the ledroom wall panel (GET /touch) full-screen on the Pi's 3.5" touchscreen (M16).
+#
+# Run from the desktop session, not systemd: labwc's autostart starts it at login
+# (the Pi autologins to rpd-labwc). Add this line to ~/.config/labwc/autostart:
+#     ~/ledroom/scripts/touch-kiosk &
+#
+# Usage: touch-kiosk [URL]   (default http://localhost:8437/touch, the api_port default)
+# The page itself retries until ledroom's API answers, so start order does not matter.
+set -euo pipefail
+
+url="${1:-http://localhost:8437/touch}"
+
+# A separate profile keeps the kiosk from fighting a normal Chromium window over the
+# profile lock, and a crash restore bubble from covering the tiles after a power cut.
+profile="$HOME/.cache/ledroom-kiosk"
+mkdir -p "$profile"
+sed -i 's/"exited_cleanly":false/"exited_cleanly":true/; s/"exit_type":"Crashed"/"exit_type":"Normal"/' \
+    "$profile/Default/Preferences" 2>/dev/null || true
+
+exec chromium \
+    --user-data-dir="$profile" \
+    --kiosk --app="$url" \
+    --ozone-platform=wayland \
+    --touch-events=enabled \
+    --noerrdialogs --disable-infobars --disable-session-crashed-bubble \
+    --password-store=basic \
+    --overscroll-history-navigation=0 \
+    --disable-pinch

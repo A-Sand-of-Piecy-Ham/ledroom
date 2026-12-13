@@ -138,3 +138,13 @@ Added 2026-12-12 from T1's plan (`docs/frames/D-plan.md`, in the main checkout).
 ## Checkpoint D
 
 The owner installs `libfreenect-dev` and the `voice` extra on the Pi, plays Pong with two swingers, says the phrase, and plays the PC track against the strip. Also checks `DepthSource`, the real Vosk recognizer and the `pc/` scripts by hand, and judges whether the 1.5 s dark phase is long enough for the spoken line.
+
+# Extension E: wall panel
+
+## M16: Touchscreen wall panel
+
+- **For:** anyone in the room picks a light mode or a game (Pong, HAL) by tapping the 3.5" screen on the Pi, without a phone. It is a second client of the M7 API, so the paper can show one networked device with a local panel and a remote dashboard.
+- **Files:** `ledroom/static/touch.html`, `ledroom/api.py` (`GET /touch`), `scripts/touch-kiosk`.
+- **Tests:** `tests/test_m7_api.py` (`test_touch_serves_the_wall_panel_html`).
+- **Notes:** the screen is an Inland 3.5" SPI hat (ILI9486 display, XPT2046/ADS7846 resistive touch, 480x320). The Pi's `piscreen` overlay binds `waveshare,rpi-lcd-35`, the in-kernel DRM `ili9486` driver (checked on the Pi, kernel 6.18), so it is a normal DRM output that labwc drives; no LCD-show scripts. Setup: `dtoverlay=piscreen,speed=16000000,rotate=90` in `/boot/firmware/config.txt`, reboot, then `~/ledroom/scripts/touch-kiosk &` in `~/.config/labwc/autostart`. Unverified on hardware: the overlay values, the output name labwc gives the panel, and whether touch lines up with the picture after rotation (if not, the overlay's `swapxy`/`invx`/`invy` parameters or a labwc `<touch mapToOutput=...>` entry fix it).
+- **If-then:** if the hat cannot sit on the header beside the PiCar-X Robot HAT (the `hifiberry-dac` overlay is its speaker), wire the hat's SPI pins with jumpers or drop the HAL speaker, and log which.
