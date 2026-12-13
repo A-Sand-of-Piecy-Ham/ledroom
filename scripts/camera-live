@@ -332,6 +332,7 @@ def plane_depths(depth_mm: np.ndarray, room: dict, K, dist) -> tuple[dict, dict]
             dep[i] = fit.depths
             info[i] = {
                 "valid": fit.n_pixels, "inliers": fit.n_inliers, "rms_mm": fit.rms_m * 1000.0,
+                "grad": fit.grad.tolist() if fit.grad is not None else None,
             }  # fmt: skip
     return dep, info
 
@@ -541,7 +542,8 @@ class SurveyMode(Mode):
         try:
             frames = list(self.frames)
             self.last = survey.solve_survey(
-                self.spec, self.cams, frames, depth_bias=True, soft=True, outlier_rounds=3
+                self.spec, self.cams, frames, depth_bias=True, soft=True, outlier_rounds=3,
+                refine_intrinsics=self.args.refine_intrinsics, register=self.args.register,
             )
             self.report = survey.format_report(self.last)
             if final and getattr(self.args, "cv", 0):
@@ -792,6 +794,10 @@ def main(argv=None) -> int:
     ap.add_argument("--keyframes", help="default: <config>/survey_frames.json")
     ap.add_argument("--every", type=int, default=3, help="survey: re-solve every N keyframes")
     ap.add_argument("--cv", type=int, default=0, metavar="K", help="survey: K-fold at the end")
+    ap.add_argument(
+        "--refine-intrinsics", action="store_true", help="survey: solve fx fy cx cy k1 k2"
+    )
+    ap.add_argument("--register", action="store_true", help="survey: solve depth-colour shift")
     ap.add_argument("--temp-c", type=float, help="track: room temperature for the CSV")
     ap.add_argument("--px-sigma", type=float, default=trackerr.PX_SIGMA, help="track: corner noise")
     ap.add_argument("--array", help="pose: array name to print in the room.toml snippet")

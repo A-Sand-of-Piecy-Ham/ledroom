@@ -74,6 +74,7 @@ class PlaneFit:
     n_inliers: int
     rms_m: float  # RMS distance of the inliers from the plane
     normal: np.ndarray  # unit normal in the camera frame, pointing at the camera
+    grad: np.ndarray | None = None  # (4, 2) d(corner depth)/d(pixel u, v), m per px
 
 
 def _normalised(K: np.ndarray, dist: np.ndarray | None, pix: np.ndarray) -> np.ndarray:
@@ -175,7 +176,15 @@ def marker_plane_depths(
     rays = np.column_stack([_normalised(K, dist, corners), np.ones(4)])
     den = rays @ n
     depths = np.where(den > 0.05, c / np.where(den > 0.05, den, 1.0), 0.0)
-    return PlaneFit(depths, int(len(z)), int(best.sum()), rms, n)
+    # depth of the plane at a corner changes by this much per pixel the sample point moves:
+    # the sensitivity of a corner's depth to a depth-to-colour registration error
+    safe = np.where(den > 0.05, den, 1.0)
+    grad = np.where(
+        (den > 0.05)[:, None],
+        -depths[:, None] * np.array([n[0] / K[0, 0], n[1] / K[1, 1]]) / safe[:, None],
+        0.0,
+    )
+    return PlaneFit(depths, int(len(z)), int(best.sum()), rms, n, grad)
 
 
 # --- the owner's constraints ----------------------------------------------------------
@@ -440,6 +449,10 @@ class SurveyResult:
     weak: list[int] = field(default_factory=list)  # marker ids seen in a single keyframe
     variance_factor: float = 1.0  # covariance was scaled by this (chi2 / dof, at least 1)
     constraints: list[ConstraintRow] = field(default_factory=list)  # soft solves only
+    registration_px: tuple[float, float] | None = None  # solved depth-to-colour shift (dx, dy)
+    registration_sigma_px: tuple[float, float] | None = None
+    intrinsics: dict[str, dict[str, tuple[float, float]]] = field(default_factory=dict)
+    # camera -> {"fx": (value, sigma), "fy", "cx", "cy", "k1", "k2"}, refined solves only
 
 
 @dataclass(frozen=True)
@@ -706,10 +719,22 @@ class _Problem:
     """Index bookkeeping, residuals and Jacobian of the survey."""
 
     def __init__(
-        self, spec, cams, frames, pix_u, depth, init, px_sigma, depth_bias=False, soft=False
+        self,
+        spec,
+        cams,
+        frames,
+        pix_u,
+        depth,
+        init,
+        px_sigma,
+        depth_bias=False,
+        soft=False,
+        register=False,
+        refine=False,
     ):
         Rcw, phi0, cen0, camc, shared0 = init
         self.spec, self.px_sigma = spec, px_sigma
+        self.extra_prior: list[tuple[int, float]] = []  # (param index, sigma) around its start
         # soft constraints: (param index, prior centre, sigma, marker id, axis)
         self.soft_rows: list[tuple[int, float, float, int, int]] = []
         self.fids = sorted(Rcw)  # frames in the problem
@@ -771,17 +796,42 @@ class _Problem:
             self.s_idx, self.b_idx = npar, npar + 1
             p0 += [1.0, 0.0]
             npar += 2
+        self.reg_idx = -1  # depth-to-colour registration shift (dx, dy), px
+        if register:
+            self.reg_idx = npar
+            p0 += [0.0, 0.0]
+            self.extra_prior += [(npar, REG_PRIOR_PX), (npar + 1, REG_PRIOR_PX)]
+            npar += 2
+        self.cam_names = sorted({frames[f].camera for f in self.fids}) if refine else []
+        self.intr_idx: dict[str, int] = {}  # camera -> first of its (fx, fy, cx, cy, k1, k2)
+        self.dfix: dict[str, np.ndarray] = {}  # camera -> (k3, p1, p2), not refined
+        for name in self.cam_names:
+            cam = cams[name]
+            dd = np.zeros(5)
+            dd[: min(5, len(cam.dist))] = np.asarray(cam.dist, float).ravel()[:5]
+            self.intr_idx[name] = npar
+            self.dfix[name] = np.array([dd[4], dd[2], dd[3]])
+            p0 += [cam.K[0, 0], cam.K[1, 1], cam.K[0, 2], cam.K[1, 2], dd[0], dd[1]]
+            sig = [INTR_F_PRIOR_FRAC * cam.K[0, 0], INTR_F_PRIOR_FRAC * cam.K[1, 1]]
+            sig += [INTR_C_PRIOR_PX] * 2 + [INTR_K_PRIOR] * 2
+            self.extra_prior += [(npar + j, s) for j, s in enumerate(sig)]
+            npar += 6
         self.p0 = np.array(p0, dtype=float)
         self.right0, self.up0, self.n0 = map(np.array, (right0, up0, n0))
         self.nxr0 = np.cross(self.n0, self.right0)
         self.nxu0 = np.cross(self.n0, self.up0)
         # observations
         o_f, o_m, pix, dep, fx, fy, cx, cy, sig = [], [], [], [], [], [], [], [], []
+        grad, raw, o_cam = [], [], []
         for f in self.fids:
             K = cams[frames[f].camera].K
             for i in pix_u[f]:
                 if i not in mpos:
                     continue
+                g = ((frames[f].depth_info or {}).get(i) or {}).get("grad")
+                grad.append(np.zeros((4, 2)) if g is None else np.asarray(g, float))
+                raw.append(np.asarray(frames[f].corners[i], float).reshape(4, 2))
+                o_cam.append(frames[f].camera)
                 own = (frames[f].sigma_px or {}).get(i)
                 sig.append(px_sigma * np.ones(4) if own is None else np.asarray(own, float))
                 o_f.append(fpos[f]), o_m.append(mpos[i]), pix.append(pix_u[f][i])
@@ -789,6 +839,9 @@ class _Problem:
                 fx.append(K[0, 0]), fy.append(K[1, 1]), cx.append(K[0, 2]), cy.append(K[1, 2])
         self.o_f, self.o_m = np.array(o_f), np.array(o_m)
         self.o_pix, self.o_dep = np.array(pix), np.array(dep, dtype=float)
+        self.o_grad = np.array(grad, dtype=float).reshape(-1, 4, 2)
+        self.o_raw = np.array(raw, dtype=float).reshape(-1, 4, 2)
+        self.o_cam = np.array(o_cam)
         self.o_k = np.array([fx, fy, cx, cy]).T
         self.o_sig = np.array(sig, dtype=float).reshape(-1, 4)  # corner sigma, px, per obs
         self.n_obs, self.npar, self.F = len(o_f), npar, F
@@ -816,10 +869,20 @@ class _Problem:
         if self.s_idx >= 0:
             with_depth = np.flatnonzero((self.o_dep > 0).any(axis=1))
             self.aff[self.s_idx] = self.aff[self.b_idx] = with_depth
-        # prior centre: the roll prior pulls to 0, the depth scale to 1
+        if self.reg_idx >= 0:
+            sloped = np.flatnonzero(
+                ((self.o_dep > 0) & (np.abs(self.o_grad).sum(axis=2) > 0)).any(1)
+            )
+            self.aff[self.reg_idx] = self.aff[self.reg_idx + 1] = sloped
+        for name, j0 in self.intr_idx.items():
+            for j in range(6):
+                self.aff[j0 + j] = np.flatnonzero(self.o_cam == name)
+        # prior centre: the roll prior pulls to 0, the depth scale to 1, intrinsics to the fit
         self.pc = np.zeros(npar)
         if self.s_idx >= 0:
             self.pc[self.s_idx] = 1.0
+        for idx, _ in self.extra_prior:
+            self.pc[idx] = self.p0[idx]
         for idx, centre, _, _, _ in self.soft_rows:
             self.pc[idx] = centre
 
@@ -849,14 +912,34 @@ class _Problem:
         W = self.corners_world(p, mk)
         Xc = np.einsum("nij,nkj->nki", R, W) + t[:, None, :]
         z = np.maximum(Xc[..., 2], 1e-3)
-        k = self.o_k[idx]
-        u = k[:, 0:1] * Xc[..., 0] / z + k[:, 2:3]
-        v = k[:, 1:2] * Xc[..., 1] / z + k[:, 3:4]
+        if self.intr_idx:  # refined intrinsics: project with the distortion, compare raw pixels
+            q = np.array([p[self.intr_idx[c] : self.intr_idx[c] + 6] for c in self.o_cam[idx]])
+            df = np.array([self.dfix[c] for c in self.o_cam[idx]])
+            x, y = Xc[..., 0] / z, Xc[..., 1] / z
+            r2 = x * x + y * y
+            k1, k2, k3 = q[:, 4:5], q[:, 5:6], df[:, 0:1]
+            p1, p2 = df[:, 1:2], df[:, 2:3]
+            rad = 1.0 + k1 * r2 + k2 * r2**2 + k3 * r2**3
+            xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+            yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+            u = q[:, 0:1] * xd + q[:, 2:3]
+            v = q[:, 1:2] * yd + q[:, 3:4]
+            tgt = self.o_raw[idx]
+        else:
+            k = self.o_k[idx]
+            u = k[:, 0:1] * Xc[..., 0] / z + k[:, 2:3]
+            v = k[:, 1:2] * Xc[..., 1] / z + k[:, 3:4]
+            tgt = self.o_pix[idx]
         out = np.zeros((len(idx), 4, 3))
         sg = self.o_sig[idx]
-        out[..., 0] = (u - self.o_pix[idx][..., 0]) / sg
-        out[..., 1] = (v - self.o_pix[idx][..., 1]) / sg
+        out[..., 0] = (u - tgt[..., 0]) / sg
+        out[..., 1] = (v - tgt[..., 1]) / sg
         d = self.o_dep[idx]
+        if self.reg_idx >= 0:  # the depth sample point is (dx, dy) px from the colour pixel
+            g = self.o_grad[idx]
+            d = np.where(
+                d > 0, d + g[..., 0] * p[self.reg_idx] + g[..., 1] * p[self.reg_idx + 1], d
+            )
         dm = p[self.s_idx] * d + p[self.b_idx] if self.s_idx >= 0 else d
         out[..., 2] = np.where(d > 0, (Xc[..., 2] - dm) / depth_sigma(d), 0.0)
         return out.reshape(len(idx), 12)
@@ -884,7 +967,7 @@ class _Problem:
         if self.s_idx >= 0:  # weak: the data fix the depth bias, this only stops a runaway
             w[self.s_idx] = 1.0 / DEPTH_SCALE_PRIOR**2
             w[self.b_idx] = 1.0 / DEPTH_OFFSET_PRIOR_M**2
-        for idx, _, sig, _, _ in self.soft_rows:
+        for idx, sig, *_ in [(r[0], r[2]) for r in self.soft_rows] + self.extra_prior:
             w[idx] = 1.0 / sig**2
         return w, w * (p - self.pc)
 
@@ -923,6 +1006,10 @@ def _rho(r: np.ndarray) -> float:
 # --- solver ---------------------------------------------------------------------------
 
 
+REG_PRIOR_PX = 3.0  # 1-sigma of the prior on the depth-to-colour registration shift, px
+INTR_F_PRIOR_FRAC = 0.01  # prior on fx, fy: this fraction of the ChArUco value (unverified)
+INTR_C_PRIOR_PX = 3.0  # prior on cx, cy around the ChArUco fit, px (unverified)
+INTR_K_PRIOR = 0.05  # prior on k1, k2 around the ChArUco fit (unverified)
 CHI2_99 = {8: 20.09, 9: 21.67, 10: 23.21, 11: 24.72, 12: 26.22}  # 99% point by dof (8 + depth)
 
 
@@ -981,8 +1068,16 @@ def _solve_once(
     use_depth: bool = True,
     depth_bias: bool = False,
     soft: bool = False,
+    register: bool = False,
+    refine_intrinsics: bool = False,
 ) -> SurveyResult:
     """Solve the markers named in ``spec`` from ``frames``. See the module doc.
+
+    ``register`` adds a depth-to-colour registration shift (dx, dy) in pixels: a corner's depth
+    is read at the plane's depth shifted by gradient * (dx, dy). It is observable only from
+    markers seen obliquely (the plane's depth gradient is then nonzero) and has a 3 px prior.
+    ``refine_intrinsics`` solves (fx, fy, cx, cy, k1, k2) of every camera, with priors around
+    the ChArUco fit, against the raw corner pixels; k3 and the tangential terms stay fixed.
 
     ``soft`` turns every given coordinate (a wall, floor or ceiling plane) and every shared-value
     tie into a Gaussian prior with the marker's ``sigma_m`` or ``spec.soft_sigma_m`` (5 mm),
@@ -1009,7 +1104,19 @@ def _solve_once(
         any(np.any(v > 0) for v in d.values()) for d in depth if d
     )  # at least one positive depth reading
     bias = depth_bias and has_depth
-    prob = _Problem(spec, cameras, frames, pix_u, depth, init, px_sigma, bias, soft)
+    prob = _Problem(
+        spec,
+        cameras,
+        frames,
+        pix_u,
+        depth,
+        init,
+        px_sigma,
+        bias,
+        soft,
+        register and has_depth,
+        refine_intrinsics,
+    )
     p = prob.p0.copy()
     all_idx = np.arange(prob.n_obs)
     r = prob.resid(p, all_idx)
@@ -1139,6 +1246,22 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
         obs_chi2=obs_chi2,
         n_keyframes=n_kf,
         variance_factor=vfac,
+        registration_px=(float(p[prob.reg_idx]), float(p[prob.reg_idx + 1]))
+        if prob.reg_idx >= 0
+        else None,
+        registration_sigma_px=(
+            float(math.sqrt(max(cov[prob.reg_idx, prob.reg_idx], 0.0))),
+            float(math.sqrt(max(cov[prob.reg_idx + 1, prob.reg_idx + 1], 0.0))),
+        )
+        if prob.reg_idx >= 0
+        else None,
+        intrinsics={
+            name: {
+                key: (float(p[j0 + j]), float(math.sqrt(max(cov[j0 + j, j0 + j], 0.0))))
+                for j, key in enumerate(("fx", "fy", "cx", "cy", "k1", "k2"))
+            }
+            for name, j0 in prob.intr_idx.items()
+        },
         constraints=[
             ConstraintRow(
                 i,
@@ -1301,6 +1424,18 @@ def format_report(result: SurveyResult) -> list[str]:
                 f"    id {c.marker:2d} {c.axis} {c.kind:6s} {c.residual_m * 1000:+6.1f} "
                 f"(sigma {c.sigma_m * 1000:.0f})"
             )
+    if result.registration_px is not None:
+        sg = result.registration_sigma_px or (0.0, 0.0)
+        lines.append(
+            f"  depth registration shift: dx {result.registration_px[0]:+.2f} (+-{sg[0]:.2f}) "
+            f"dy {result.registration_px[1]:+.2f} (+-{sg[1]:.2f}) px; a shift within its sigma "
+            "is not evidence of a shift"
+        )
+    for name, vals in result.intrinsics.items():
+        lines.append(
+            f"  refined intrinsics {name}: "
+            + " ".join(f"{k} {v:.4g} (+-{s:.2g})" for k, (v, s) in vals.items())
+        )
     lines += format_coverage(coverage(result))
     lines += _depth_lines(result) + _check_lines(result)
     return lines
@@ -1722,6 +1857,8 @@ def resolve(
     use_depth: bool = True,
     keyframes: Path | None = None,
     bootstrap: int = 0,
+    refine_intrinsics: bool = False,
+    register: bool = False,
 ) -> tuple[list[str], SurveyResult | None]:
     """Re-detect markers in the archived keyframe images and solve again (report lines, result).
 
@@ -1770,6 +1907,7 @@ def resolve(
                             "valid": fit.n_pixels,
                             "inliers": fit.n_inliers,
                             "rms_mm": fit.rms_m * 1000.0,
+                            "grad": fit.grad.tolist(),
                         }
             frames.append(
                 Frame(name, room, dep or None, info or None, d["image"], d.get("depth_png"))
@@ -1803,6 +1941,8 @@ def resolve(
         depth_bias=use_depth,
         soft=True,
         outlier_rounds=3,
+        refine_intrinsics=refine_intrinsics,
+        register=register and use_depth,
     )
     lines = notes + format_report(result)
     if cv_folds:
@@ -1840,6 +1980,10 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--survey", type=Path, help="default: <config>/survey.toml")
     rs.add_argument("--intrinsics-dir", type=Path, help="default: <config>/cameras")
     rs.add_argument("--cv", type=int, default=0, metavar="K", help="K-fold cross-validation")
+    rs.add_argument(
+        "--refine-intrinsics", action="store_true", help="solve fx fy cx cy k1 k2 per camera"
+    )
+    rs.add_argument("--register", action="store_true", help="solve the depth-to-colour shift")
     rs.add_argument("--no-depth", action="store_true", help="ignore the archived depth")
     rs.add_argument(
         "--bootstrap",
@@ -1860,6 +2004,8 @@ def main(argv: list[str] | None = None) -> int:
         cv_folds=args.cv,
         use_depth=not args.no_depth,
         bootstrap=args.bootstrap,
+        refine_intrinsics=args.refine_intrinsics,
+        register=args.register,
     )
     print("\n".join(lines))
     out = args.out or args.config / "survey_report.txt"

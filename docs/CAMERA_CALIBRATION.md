@@ -127,10 +127,38 @@ noted.
    `sx sy sz`. If they differ by a factor of 2 or more, pass the measured corner noise as
    `--px-sigma`.
 
-Not done: bootstrap intervals, soft planes/shared values, robust outlier gating, stationary
-keyframe integration, intrinsics refinement and the camera-to-array offset. They are in the
-log as gaps; the survey treats the walls and shared values as exact and the camera optical
-centre as the array centre, so state both as assumptions in the paper.
+Also built (all unverified on hardware; thresholds are in the log):
+
+- **Detection screening.** A marker quad that is not convex, has a side under 20 px, or is seen
+  more than 70 deg off face-on is rejected (survey and `resolve`); corners are sub-pixel refined.
+- **Stationary keyframes.** Survey mode waits until the camera has been still (mean corner
+  motion under 0.5 px for 0.5 s), averages those frames' corners and plane-fit depth, and uses
+  sigma = std / sqrt(N), at least 0.1 px, divided by cos(view angle), as that keyframe's weight.
+  Hold the camera still for a second at each spot.
+- **Outliers and honesty.** Observations over the 99% chi2 point are dropped and the survey
+  re-solved (3 rounds); dropped counts per marker and markers seen in only one keyframe
+  ("WEAK") are reported; sigmas are scaled by the residual size when it exceeds the assumed
+  noise. `python3 -m ledroom.survey resolve --bootstrap N` (default 100) resamples whole
+  camera positions and prints a 95% interval per marker in cm.
+- **Coverage.** Survey mode prints the markers that still need views (sigma over 2 cm or
+  views spread under 20 deg); the report has the full table.
+- **Soft constraints.** Given wall, floor and ceiling coordinates and shared-value ties are
+  priors of 5 mm (`soft_sigma_m` in `survey.toml`, `sigma_m` on a marker) and the report lists
+  the largest residuals.
+- **Camera to array offset.** `config/cameras/<name>_array_offset.toml` (`x`, `y`, `z` in camera
+  axes, metres, x right, y down, z forward; `yaw_deg`) moves the `[[array]]` snippet from the
+  camera to the array centre. Defaults: Kinect 0, +0.03 (3 cm below the lens), 0; unverified, and
+  logged as a gap. PS3 Eye 0, 0, 0: measure with the ruler from lens centre to array centre.
+- **Second-order unknowns.** `resolve --refine-intrinsics` solves fx, fy, cx, cy, k1, k2 per
+  camera with priors around the ChArUco fit; `--register` solves the depth-to-colour shift
+  (dx, dy), observable only from obliquely seen markers. Treat a value inside its own sigma as
+  no evidence.
+
+Kinect warm-up: run the Kinect for at least 10 minutes before surveying (unverified: depth
+drift while the sensor warms up has not been measured here).
+
+Still assumed: the markers are flat and all four corners are taped; the survey has no
+camera-clock modelling (frames are taken while still, so timing does not enter).
 
 **Why depth to colour is not calibrated from infrared.** Registered depth uses the factory
 registration, which ignores our own colour intrinsics, so depth can sit a few pixels off the

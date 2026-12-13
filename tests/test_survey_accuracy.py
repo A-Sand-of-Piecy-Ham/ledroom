@@ -588,3 +588,24 @@ def test_array_offset_rotates_into_the_room_and_loads_from_file(tmp_path):
     (tmp_path / "cameras" / "eye_array_offset.toml").write_text("x = 0.05\nyaw_deg = -2.0\n")
     got = camcal.load_array_offset(tmp_path, "eye")
     assert got.x == 0.05 and got.yaw_deg == -2.0 and got.verified
+
+
+# --- E. second-order unknowns ---------------------------------------------------------------
+
+
+def test_refine_intrinsics_and_registration_run_and_stay_near_truth():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = ts.make_frames(6, per_cam=10, depth=True)
+    base = survey.solve_survey(spec, ts.CAMS, frames, depth_bias=True)
+    res = survey.solve_survey(
+        spec, ts.CAMS, frames, depth_bias=True, register=True, refine_intrinsics=True
+    )
+    assert res.registration_px is not None and max(map(abs, res.registration_px)) < 3.0
+    assert set(res.intrinsics) == set(ts.CAMS)
+    for name, vals in res.intrinsics.items():
+        K = ts.CAMS[name].K
+        assert vals["fx"][0] == pytest.approx(K[0, 0], rel=0.02) and vals["fx"][1] > 0
+    assert res.rms_all_px <= base.rms_all_px * 1.2
+    text = "\n".join(survey.format_report(res))
+    assert "refined intrinsics" in text and "registration shift" in text
+    assert not base.intrinsics and base.registration_px is None
