@@ -129,7 +129,9 @@ Measured (the source of each number is in brackets):
 
 - Lens calibration RMS reprojection: Kinect 0.25 px, PS3 Eye 0.32 px;
   HFOV 64.3° / 63.3° [`config/cameras/*.json` on the Pi].
-- Kinect depth noise at a flat wall [`config/depth_noise.csv`]:
+- Kinect depth noise at a flat wall [`config/depth_noise.csv`; figure
+  [fig-depth-noise.png](fig-depth-noise.png), from
+  `uv run --with matplotlib docs/paper/fig_depth_noise.py`]:
   - at ~1.1 m: temporal σ 0.4–0.9 mm, spatial RMS about a plane 4.3–5.5 mm;
   - at ~2.3 m: temporal σ 3.3–8.7 mm, spatial RMS 11.8–12.2 mm;
   - so the assumed 10 + 3d² mm model is conservative by about 2–3×.
@@ -137,18 +139,43 @@ Measured (the source of each number is in brackets):
     fit and drop them or explain them.
 - Depth-to-colour registration shift: about −8 px in x, +3 px in y.
   Only the rows with correlation peak ≥ 0.15 count.
-- Room survey (merged code, 2026-12-13):
-  - 0.50 px reprojection;
+- Room survey [`python3 -m ledroom.survey resolve --cv 5` on the Pi,
+  2026-12-13; 81 keyframes, 14 markers solved]:
+  - reprojection RMS 0.51 px over all corners; depth RMS 2.1 cm;
+  - 5-fold cross-validation: held-out reprojection 0.54 px and held-out
+    depth 25 mm over 756 corners; marker positions move 1.5 cm RMS
+    between folds (worst 2.4 cm);
+  - room size H 2.689 m ± 3.9 cm, MAX_X 3.835 m ± 8.6 cm, MAX_Y 4.476 m
+    ± 1.6 cm;
   - fitted corner angles 88.7 / 91.6 / 91.2 / 88.5° (the room isn't
     square);
-  - room size MAX_X 3.835 m ± 8.5 cm, MAX_Y 4.475 m ± 1.6 cm.
-  - Unresolved conflicts to report honestly: id 15 (y +5.5 cm), id 3
-    (z +4.7 cm), id 2 (y −3.2 cm), id 19 never seen.
+  - the solve also fits the Kinect's depth bias (corrected = 0.9695 ×
+    measured + 7.8 mm) and a depth σ of 2.5 + 3.39 d² mm, an upper bound
+    since it includes solver error (the dotted curve in the depth-noise
+    figure);
+  - unresolved conflicts to report honestly: id 15 (y +5.5 cm), id 3
+    (z +4.5 cm), id 2 (y −3.2 cm), id 19 never seen. The report marks
+    every marker "needs more views" (σ over 2 cm or view spread under
+    20°).
+- Room plan figure: `python3 scripts/room-plan plan.png` on the Pi draws
+  the solved markers, walls, arrays and LED path. **Not usable yet:** the
+  array positions and LED path in `config/room.toml` are still the
+  placeholders (a 5 × 4 m room), so the strip is drawn outside the walls.
 - DoA synthetic results: the coherence values in section 2; an
   11° error at ±75° on the Eye for a narrow-band source (the PHAT
   whitening lesson).
 
-Still to measure (each about 10 min; pick 1–2):
+Still to measure (each about 10 min; pick 1–2). First, two prerequisites:
+
+- `sudo systemctl restart ledroom` on the Pi (loads `/touch` and the
+  latest code).
+- Tape-measure in room metres (origin at the corner where walls x = 0 and
+  y = 0 meet; x along the y = 0 wall, as in the room plan): each array's
+  centre and the direction it faces, and the strip's start, each corner
+  it turns and its end. These go into `config/room.toml` (`position`,
+  `facing_deg`, `path`). Without them the position trial and locate mode
+  point at the wrong LEDs; the bearing trial is relative to the array,
+  so it works without them.
 
 - **DoA on hardware:** clap at 5 known bearings (−60, −30, 0, 30, 60°)
   per array, 5 claps each, and report the mean absolute error and
