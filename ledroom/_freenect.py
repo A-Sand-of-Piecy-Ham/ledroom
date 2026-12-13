@@ -5,9 +5,14 @@ reads the colour image, and asks for FREENECT_DEPTH_REGISTERED, depth in millime
 aligned pixel-for-pixel with the colour image, so a marker corner found in the colour frame
 indexes the depth frame directly.
 
-Enum values are those of libfreenect.h: video RGB = 0; depth REGISTERED = 4, MM = 5.
-Unverified against the installed header on the Pi (libfreenect is not installed there as of
-2026-12-12), so ``KinectSync`` takes them as arguments.
+Enum values checked against /usr/include/libfreenect.h on the Pi (libfreenect 0.5.3,
+2026-12-12): FREENECT_VIDEO_RGB = 0; FREENECT_DEPTH_REGISTERED = 4, FREENECT_DEPTH_MM = 5.
+libfreenect_sync has no argument to choose subdevices (motor, camera, audio); whether it leaves
+the microphone array to another process is checked on the Pi by running the bridge next to the
+ledroom service (docs/CAMERA_CALIBRATION.md).
+
+Only one process may own the camera, so on the Pi this class is used by ``scripts/kinect-bridge``
+alone; everything else reads the bridge's outputs (v4l2loopback colour, ``ledroom.kinect_shm``).
 """
 
 from __future__ import annotations

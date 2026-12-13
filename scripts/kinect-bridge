@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Kinect bridge: the one process that owns the Kinect camera, many readers.
+
+libfreenect (through libfreenect_sync, ledroom/_freenect.py) reads colour and registered depth
+together; this script republishes them:
+
+- colour (BGR24, 640x480) to three v4l2loopback devices, /dev/video40 (motion-watch), 41
+  (camera-live) and 42 (spare), which cv2.VideoCapture reads like a webcam. Three devices because
+  v4l2loopback 0.15 lets only one reader at a time call VIDIOC_S_FMT, which cv2 always does: a
+  second cv2 reader of the same device fails with EBUSY (seen 2026-12-12);
+- registered depth (uint16 mm, aligned with the colour image) with a frame counter and timestamp
+  to /dev/shm/kinect-depth; layout and reader in ledroom/kinect_shm.py.
+
+Needs the kernel's gspca_kinect unloaded (deploy/modprobe-kinect.conf blacklists it) and
+v4l2loopback loaded (deploy/v4l2loopback.conf; scripts/setup-kinect-bridge installs both).
+Run as the service ``kinect-bridge`` (deploy/kinect-bridge.service) or by hand:
+
+    python3 scripts/kinect-bridge [--device /dev/video40] [--shm PATH] [--fps 15]
+
+A failed read closes and reopens the Kinect after a pause; after MAX_FAILS in a row the process
+exits and systemd restarts it (a USB drop can leave libfreenect_sync stuck).
+"""
+
+import argparse
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import _freenect, kinect_shm, v4l2_out  # noqa: E402
+
+DEVICES = ["/dev/video40", "/dev/video41", "/dev/video42"]
+MAX_FAILS = 10
+RETRY_S = 2.0
+REPORT_S = 30.0
+STALL_S = 15.0  # no frame for this long: the process exits and systemd restarts it
+
+
+class Watchdog:
+    """Exits the process when ``kick`` has not been called for STALL_S.
+
+    libfreenect_sync's reads can block forever when the Kinect re-enumerates on USB (seen on
+    the first start after gspca_kinect was unloaded); exiting lets systemd start a clean process.
+    """
+
+    def __init__(self):
+        self.last = time.monotonic()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def kick(self) -> None:
+        self.last = time.monotonic()
+
+    def _watch(self) -> None:
+        while True:
+            time.sleep(1)
+            if time.monotonic() - self.last > STALL_S:
+                print(f"no Kinect frame for {STALL_S:.0f}s, exiting for a restart", flush=True)
+                os._exit(2)
+
+
+def run(args) -> int:
+    dog = Watchdog()
+    fourcc = v4l2_out.FOURCC_YUYV if args.format == "yuyv" else v4l2_out.FOURCC_BGR24
+    outs = [v4l2_out.LoopbackWriter(d, 640, 480, fourcc) for d in args.device or DEVICES]
+    shm = kinect_shm.DepthWriter(args.shm)
+    min_dt = 1.0 / args.fps if args.fps > 0 else 0.0
+    fails, frames, last_pub, t_report = 0, 0, 0.0, time.monotonic()
+    k = None
+    while True:
+        try:
+            if k is None:
+                k = _freenect.KinectSync()
+            bgr, depth = k.read()
+        except OSError as e:
+            fails += 1
+            print(f"kinect read failed ({fails}/{MAX_FAILS}): {e}", flush=True)
+            if k is not None:
+                k.close()
+                k = None
+            if fails >= MAX_FAILS:
+                return 1
+            time.sleep(RETRY_S)
+            continue
+        fails = 0
+        dog.kick()
+        now = time.monotonic()
+        if now - last_pub < min_dt:
+            continue
+        last_pub = now
+        shm.publish(depth)
+        data = v4l2_out.frame_bytes(bgr, fourcc)
+        for out in outs:
+            out.write_bytes(data)
+        frames += 1
+        if now - t_report >= REPORT_S:
+            print(f"published {frames} frames, {frames / (now - t_report):.1f}/s", flush=True)
+            frames, t_report = 0, now
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument(
+        "--device",
+        action="append",
+        help=f"v4l2loopback device for colour, repeatable (default: {' '.join(DEVICES)})",
+    )
+    ap.add_argument("--shm", default=kinect_shm.DEFAULT_PATH, help="depth shared-memory file")
+    ap.add_argument("--fps", type=float, default=15.0, help="publish rate cap, 0 = every frame")
+    ap.add_argument("--format", choices=["bgr24", "yuyv"], default="bgr24")
+    return run(ap.parse_args())
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

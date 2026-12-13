@@ -9,7 +9,8 @@ the running ledroom service over its HTTP API only.
   at least SCARE_AFTER_S, wait SCARE_DELAY_S first, then trigger the HAL
   sequence (POST /api/hal), which restores the previous mode itself.
 
-Run on the Pi: python3 scripts/motion-watch [--device 8] [--threshold F]
+Reads the colour image from the kinect-bridge service's v4l2loopback device (/dev/video40).
+Run on the Pi: python3 scripts/motion-watch [--device /dev/video40] [--threshold F]
 Range check: scripts/motion-watch --test prints the moved fraction ~5 times a
 second and does nothing else (no API calls, no audio), so you can walk away
 from the camera and read where the number drops under the threshold.
@@ -70,11 +71,16 @@ def current_mode():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", type=int, default=8, help="Kinect RGB /dev/videoN")
+    ap.add_argument(
+        "--device",
+        default="/dev/video40",
+        help="colour source: the kinect-bridge loopback by default; 8 or /dev/video8 is the "
+        "kernel gspca_kinect node (only when the bridge is reverted)",
+    )
     ap.add_argument("--threshold", type=float, default=MOVED_FRACTION, help="moved fraction")
     ap.add_argument("--test", action="store_true", help="print moved fraction, change nothing")
     args = ap.parse_args()
-    cap = cv2.VideoCapture(args.device, cv2.CAP_V4L2)
+    cap = cv2.VideoCapture(int(args.device) if args.device.isdigit() else args.device, cv2.CAP_V4L2)
     bg = None  # running-average background, float32
     last_motion = time.monotonic()
     asleep_since = None

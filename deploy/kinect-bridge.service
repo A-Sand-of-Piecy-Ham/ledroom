@@ -1,0 +1,16 @@
+[Unit]
+Description=ledroom Kinect bridge: libfreenect colour to v4l2loopback, registered depth to /dev/shm
+After=systemd-modules-load.service
+Before=motion-watch.service
+
+[Service]
+Type=simple
+User=user
+SupplementaryGroups=video plugdev
+WorkingDirectory=/home/user/ledroom
+ExecStart=/usr/bin/python3 -u scripts/kinect-bridge
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
