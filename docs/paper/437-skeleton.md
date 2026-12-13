@@ -51,6 +51,18 @@ Points to make, in your words:
   difference is a clean IoT point.
 - **Audio features:** FFT bands, onset detection, spectral flatness (the
   clap detector).
+  - Music bars: 40 mel-spaced bands from 80 to 7900 Hz, drawn with linear
+    interpolation between band centers and a continuous hue, so the strip
+    reads as one frequency axis instead of 7 blocks.
+  - Each bar scales to its own recent peak (30 dB range) above a tracked
+    noise floor, but its full scale may sit at most 12 dB below the loudest
+    bar's. Without that cap an overtone 30 dB under its note lit at full
+    brightness (pure-sine test: 1.00), so every note also lit the octaves
+    above it; with it the overtone reads 0.4 [tests/test_band_cap.py].
+  - Clap = onset (spectral flux > 3× its running median) whose block has
+    flatness ≥ 0.45. An idle room on the Pi peaks at 0.32–0.37, which sat
+    above the first cutoff (0.35) and flashed on every beat. unverified: a
+    real clap's flatness.
 - **Direction of arrival:** SRP-PHAT over mic pairs, searched over
   theta from −90 to 90°, in a 300–4000 Hz band. The confidence is
   `sharpness = P_max / (pairs × bins)`, a coherence in [0, 1]:
@@ -70,6 +82,21 @@ Points to make, in your words:
   - 5-fold cross-validation and a bootstrap over camera positions.
   - Walls are fitted as lines, so the room may be off-square.
   - LED positions come from a camera scan (`config/led_map.png`).
+  - Strip calibration, three versions:
+    1. M11: one fixed camera, one LED lit at a time (~40 s), 2-D map only.
+    2. M17: the strip is modeled as a polyline along two surveyed walls
+       (corner index, height, LED pitch) and fitted by reprojection
+       error from one ArUco-posed view; it fails when the whole strip
+       doesn't fit in that view.
+    3. M18: handheld, many views. Every LED blinks its index as a 9-bit
+       Gray code (pattern + inverse per bit, ~2 s per view), decoded per
+       pixel because neighboring LEDs are ~3 px apart and their blobs
+       merge. Each view has its own ArUco pose; a view is rejected if the
+       dark frames before and after differ (the hand moved). All views
+       are pooled into one fit. Considered and not built: a single-shot
+       color De Bruijn code (tolerates motion, but color classification
+       on the PS3 Eye and occlusion breaking code windows made it ~2–3×
+       the work).
 - **Effects:** pure functions that return an (N, 3) frame. A software
   7 A current cap runs on top of WLED's ABL, because 300 LEDs at full
   white draw about 18 A on a 10 A supply.
@@ -118,6 +145,8 @@ Points to make, in your words:
 | Sound localization (stretch) | Built: SRP-PHAT on two arrays + intersection | Core feature now |
 | — | HAL voice sequence, phone dashboard, systemd service | Added |
 | — | Touchscreen wall panel for picking modes and games | Added |
+| — | Handheld Gray-code strip calibration (M18) | One fixed view couldn't see the whole strip |
+| Hue mode, Kinect Pong (extension D) | Not built (stubs) | Time; hidden or listed as future work |
 
 ## 4. Results (20)
 
@@ -147,7 +176,7 @@ Measured (the source of each number is in brackets):
   - so the assumed 10 + 3d² mm model is conservative by about 2–3×.
   - Two 2 m rows have a spatial RMS of 422 mm: treat them as a bad plane
     fit and drop them or explain them.
-- Depth-to-colour registration shift: about −8 px in x, +3 px in y.
+- Depth-to-color registration shift: about −8 px in x, +3 px in y.
   Only the rows with correlation peak ≥ 0.15 count.
 - Room survey [`python3 -m ledroom.survey resolve --cv 5` on the Pi,
   2026-12-13; 81 keyframes, 14 markers solved]:
