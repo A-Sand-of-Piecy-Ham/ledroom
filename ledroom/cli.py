@@ -66,7 +66,9 @@ def _calibrate(args) -> int:
     from .config import load_config
 
     cfg = load_config(args.config)
-    device = args.device or {"eye": "/dev/video9"}.get(args.camera, "/dev/video9")
+    from .calib import EYE_DEVICE
+
+    device = args.device or EYE_DEVICE
     if args.walls:
         from .calib import run_wall_calibration
 
@@ -117,7 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(fn=_audio_record)
 
     cal = sub.add_parser("calibrate", help="find each LED with the camera; write the LED map")
-    cal.add_argument("--device", help="V4L2 camera; default from --camera (eye: /dev/video9)")
+    cal.add_argument(
+        "--device", help="V4L2 camera; default: the PS3 Eye by its /dev/v4l/by-id name"
+    )
     cal.add_argument("--camera", default="eye", help="intrinsics name in config/cameras/")
     cal.add_argument("--walls", help="two wall marker ids, e.g. 8,1: fit the strip to the walls")
     cal.add_argument("--markers", default="config/markers.survey.toml", help="surveyed markers")

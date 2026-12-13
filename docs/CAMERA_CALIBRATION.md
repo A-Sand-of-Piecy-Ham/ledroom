@@ -246,6 +246,10 @@ prints the share of the floor seen by two cameras and the share with quality 0.7
 
 ## Devices on the Pi (2026-12-12)
 
+The numbers below move between boots: on 2026-12-13 the Kinect had no RGB node and the PS3 Eye
+was `/dev/video8`. Use `/dev/v4l/by-id/usb-OmniVision_Technologies__Inc._USB_Camera-B4.09.24.1-video-index0`
+(`ledroom.calib.EYE_DEVICE`, the calibrate default) or check `v4l2-ctl --list-devices`.
+
 `/dev/video8` Xbox NUI Camera (Kinect RGB); `/dev/video9` "USB Camera-B4.09.24.1" (PS3 Eye,
 raw Bayer GRBG). Checked read-only on 2026-12-12: OpenCV (V4L2) opens `/dev/video9` and
 returns a colour frame, shape (480, 640, 3); the driver negotiates YUYV and cv2 converts, so no
