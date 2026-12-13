@@ -475,3 +475,28 @@ def test_per_observation_sigma_changes_the_weighting():
     b = survey.solve_survey(spec, ts.CAMS, tight)
     assert a.rms_px != b.rms_px
     assert max(max(s) for s in b.sigma_m.values()) < max(max(s) for s in a.sigma_m.values())
+
+
+# --- C. outliers ----------------------------------------------------------------------------
+
+
+def test_outlier_observation_is_dropped_and_improves_the_fit():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = ts.make_frames(3, per_cam=12)
+    f0 = frames[0]
+    i0 = sorted(f0.corners)[0]
+    bad = [
+        survey.replace(f0, corners={**f0.corners, i0: f0.corners[i0] + np.array([25.0, -18.0])})
+    ] + frames[1:]
+    plain = survey.solve_survey(spec, ts.CAMS, bad)
+    gated = survey.solve_survey(spec, ts.CAMS, bad, outlier_rounds=3)
+    assert gated.dropped_obs.get(i0, 0) >= 1
+    assert gated.rms_all_px < plain.rms_all_px
+    assert "outliers dropped" in "\n".join(survey.format_report(gated))
+
+
+def test_weak_marker_seen_once_is_flagged():
+    spec = survey.load_survey(ts.EXAMPLE)
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1, single_17=True), outlier_rounds=1)
+    assert res.weak == [17] and "WEAK" in "\n".join(survey.format_report(res))
+    assert res.variance_factor >= 1.0

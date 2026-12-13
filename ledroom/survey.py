@@ -30,7 +30,7 @@ import json
 import math
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -426,6 +426,12 @@ class SurveyResult:
     depth_sigma_fit: tuple[float, float] | None = None  # (a, b) of a + b d^2, metres
     checks: list[CheckRow] = field(default_factory=list)
     rulers: list[RulerRow] = field(default_factory=list)
+    obs_chi2: list[tuple[int, int, float, int]] = field(default_factory=list)
+    # (input frame index, marker id, chi2, dof) per observation of the final solve
+    dropped_obs: dict[int, int] = field(default_factory=dict)  # marker id -> observations dropped
+    n_keyframes: dict[int, int] = field(default_factory=dict)  # marker id -> keyframes using it
+    weak: list[int] = field(default_factory=list)  # marker ids seen in a single keyframe
+    variance_factor: float = 1.0  # covariance was scaled by this (chi2 / dof, at least 1)
 
 
 @dataclass(frozen=True)
@@ -877,7 +883,55 @@ def _rho(r: np.ndarray) -> float:
 # --- solver ---------------------------------------------------------------------------
 
 
+CHI2_99 = {8: 20.09, 9: 21.67, 10: 23.21, 11: 24.72, 12: 26.22}  # 99% point by dof (8 + depth)
+
+
 def solve_survey(
+    spec: SurveySpec,
+    cameras: dict[str, Camera],
+    frames: list[Frame],
+    *,
+    outlier_rounds: int = 0,
+    **kw,
+) -> SurveyResult:
+    """Solve the markers named in ``spec`` from ``frames``; see ``_solve_once`` for ``kw``.
+
+    With ``outlier_rounds`` > 0, after each solve an observation (one marker in one keyframe)
+    whose normalised residual chi2 exceeds the 99% point is dropped and the survey is solved
+    again, at most that many times. The residuals are first scaled by the median observation's
+    chi2 per dof when that is above 1 (the sigmas are optimistic), so a systematically
+    underestimated sigma does not delete everything. Dropped counts are in ``dropped_obs``.
+    """
+    res = _solve_once(spec, cameras, frames, **kw)
+    dropped: dict[int, int] = {}
+    cur = list(frames)
+    for _ in range(outlier_rounds):
+        if not res.obs_chi2:
+            break
+        scale = max(1.0, float(np.median([c / d for _, _, c, d in res.obs_chi2])) / 0.92)
+        bad = [(f, i) for f, i, c, d in res.obs_chi2 if c > CHI2_99[d] * scale]
+        if not bad:
+            break
+        for f, i in bad:
+            dropped[i] = dropped.get(i, 0) + 1
+            fr = cur[f]
+            cur[f] = replace(
+                fr,
+                corners={k: v for k, v in fr.corners.items() if k != i},
+                depth={k: v for k, v in (fr.depth or {}).items() if k != i} or None,
+                depth_info={k: v for k, v in (fr.depth_info or {}).items() if k != i} or None,
+                sigma_px={k: v for k, v in (fr.sigma_px or {}).items() if k != i} or None,
+            )
+        try:
+            res = _solve_once(spec, cameras, cur, **kw)
+        except ValueError:  # nothing left to solve: keep the previous solution
+            break
+    res.dropped_obs = dropped
+    res.weak = sorted(i for i, n in res.n_keyframes.items() if n == 1)
+    return res
+
+
+def _solve_once(
     spec: SurveySpec,
     cameras: dict[str, Camera],
     frames: list[Frame],
@@ -954,7 +1008,16 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
     cov = np.linalg.inv(A + 1e-9 * np.eye(prob.npar))
     nres = int(np.count_nonzero(prob.o_dep > 0)) + 8 * prob.n_obs
     chi2 = float(np.sum((r.ravel() * sw) ** 2))
-    cov *= max(1.0, chi2 / max(nres - prob.npar, 1))
+    vfac = max(1.0, chi2 / max(nres - prob.npar, 1))
+    cov *= vfac
+    rr0 = r.reshape(-1, 4, 3)
+    dof_o = 8 + np.count_nonzero(prob.o_dep > 0, axis=1)
+    chi2_o = (rr0[..., :2] ** 2).sum(axis=(1, 2)) + (rr0[..., 2] ** 2).sum(axis=1)
+    obs_chi2 = [
+        (prob.fids[prob.o_f[k]], prob.mids[prob.o_m[k]], float(chi2_o[k]), int(dof_o[k]))
+        for k in range(prob.n_obs)
+    ]
+    n_kf = {i: int(np.sum(prob.o_m == k)) for k, i in enumerate(prob.mids)}
     cen = prob.centres(p)
     shared = {n: float(p[6 * F + k]) for k, n in enumerate(prob.snames)}
     shared_sigma = {
@@ -1026,6 +1089,9 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
         depth_sigma_fit=_sigma_curve(bins),
         checks=checks,
         rulers=rulers,
+        obs_chi2=obs_chi2,
+        n_keyframes=n_kf,
+        variance_factor=vfac,
     )
 
 
@@ -1151,6 +1217,21 @@ def format_report(result: SurveyResult) -> list[str]:
         lines.append(f"  never seen: {result.unseen}")
     if result.dropped_frames:
         lines.append(f"  frames that could not be placed: {result.dropped_frames}")
+    if result.dropped_obs:
+        lines.append(
+            "  outliers dropped (chi2 over the 99% point): "
+            + ", ".join(f"id {i}: {n}" for i, n in sorted(result.dropped_obs.items()))
+        )
+    if result.weak:
+        lines.append(
+            f"  WEAK (seen in one keyframe only, no redundancy): ids {result.weak}; "
+            "film them from a second place"
+        )
+    if result.variance_factor > 1.0:
+        lines.append(
+            f"  sigmas scaled by sqrt({result.variance_factor:.2f}): the residuals are larger "
+            "than the assumed noise"
+        )
     lines += _depth_lines(result) + _check_lines(result)
     return lines
 
@@ -1475,7 +1556,9 @@ def resolve(
     )
     if len(frames) < 2:
         return notes + ["too few keyframes to solve"], None
-    result = solve_survey(spec, cams, frames, use_depth=use_depth, depth_bias=use_depth)
+    result = solve_survey(
+        spec, cams, frames, use_depth=use_depth, depth_bias=use_depth, outlier_rounds=3
+    )
     lines = notes + format_report(result)
     if cv_folds:
         cv = cross_validate(spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth)

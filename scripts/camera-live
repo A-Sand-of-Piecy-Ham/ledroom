@@ -538,7 +538,9 @@ class SurveyMode(Mode):
     def _solve(self, final: bool = False):
         try:
             frames = list(self.frames)
-            self.last = survey.solve_survey(self.spec, self.cams, frames, depth_bias=True)
+            self.last = survey.solve_survey(
+                self.spec, self.cams, frames, depth_bias=True, outlier_rounds=3
+            )
             self.report = survey.format_report(self.last)
             if final and getattr(self.args, "cv", 0):
                 k = min(self.args.cv, len(frames))
