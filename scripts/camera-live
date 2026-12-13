@@ -394,6 +394,7 @@ class SurveyMode(Mode):
         self.rejected: dict[int, str] = {}
         self.gate = survey.StillGate()
         self.report: list[str] = []
+        self.wait = "point at 2+ markers"  # why no keyframe is being taken, for the overlay
         self.spec_lines: list[str] = []  # the spec check block at the top of self.report
         self.conflicts: list[survey.SpecConflict] = []
         self.busy = threading.Lock()
@@ -513,17 +514,25 @@ class SurveyMode(Mode):
     def step(self, img, det, depth):
         room = {i: np.asarray(c, float) for i, c in det.items() if i in self.spec.markers}
         room, self.rejected = camcal.screen_detections(room, self.intr.K, self.intr.dist)
-        got = self.gate.add(
-            time.monotonic(), room if len(room) >= 2 else {}, (img.copy(), depth)
-        )
+        got = self.gate.add(time.monotonic(), room if len(room) >= 2 else {}, (img.copy(), depth))
         if got is not None:
             room, dep, info, sigma, n = self._integrate(*got)
+        if got is None:
+            w = self.gate.win
+            held = w[-1][0] - w[0][0] if len(w) > 1 else 0.0
+            self.wait = (
+                "need 2+ markers in view"
+                if len(room) < 2
+                else f"hold still: {held:.1f} / {self.gate.seconds:.1f} s"
+            )
+        elif not self._novel(room):
+            self.wait = f"view too close to an earlier keyframe: move (>{MIN_SHIFT_PX:.0f} px)"
+        else:
+            self.wait = "keyframe taken"
         if got is not None and self._novel(room):
             image, depth_png = self._archive(*got[1][-1])  # the last frame stands for the image
             self.frames.append(
-                survey.Frame(
-                    self.name, room, dep or None, info or None, image, depth_png, sigma, n
-                )
+                survey.Frame(self.name, room, dep or None, info or None, image, depth_png, sigma, n)
             )
             self.since += 1
             self._save_keyframes()
@@ -540,8 +549,16 @@ class SurveyMode(Mode):
         head = [f"survey {self.name}: {mine} keyframes, {len(room)} markers in view"]
         if self.rejected:
             head.append("rejected: " + ", ".join(f"{i} ({w})" for i, w in self.rejected.items()))
+        head.append(self.wait)
         if self.last is not None:  # live coverage: which markers still need views
             head += survey.format_coverage(survey.coverage(self.last), full=False)
+        else:  # before the first solve: which markers no keyframe has seen yet
+            seen = {i for f in self.frames for i in f.corners}
+            unseen = sorted(set(self.spec.markers) - seen)
+            need = max(2, self.args.every) - len(self.frames)
+            head.append(f"first solve after {need} more keyframe(s)" if need > 0 else "solving...")
+            if unseen:
+                head.append("no keyframe yet: " + " ".join(map(str, unseen)))
         head += self.spec_lines[:1] + [c.line().strip() for c in self.conflicts[:3]]
         return head + self.report[len(self.spec_lines) :][:1]
 
@@ -739,7 +756,11 @@ class TrackMode(Mode):
             found[i] = (p, sig, self.static.add(i, frame_t, p))
             lines.append(
                 f"tag {i}: {p[0]:.2f} {p[1]:.2f} {p[2]:.2f} m"
-                + (f" +-{sig[0] * 100:.0f}/{sig[1] * 100:.0f}/{sig[2] * 100:.0f} cm" if sig is not None else "")
+                + (
+                    f" +-{sig[0] * 100:.0f}/{sig[1] * 100:.0f}/{sig[2] * 100:.0f} cm"
+                    if sig is not None
+                    else ""
+                )
             )
         st = self._poll()
         self.state = {
@@ -749,7 +770,9 @@ class TrackMode(Mode):
         }
         if found and self.args.log:
             self._log(found, st, frame_t, src, cam_sig)
-        return [f"track {self.name}: camera at {pos[0]:.2f} {pos[1]:.2f} {pos[2]:.2f} ({src})"] + lines
+        return [
+            f"track {self.name}: camera at {pos[0]:.2f} {pos[1]:.2f} {pos[2]:.2f} ({src})"
+        ] + lines
 
     def _header(self) -> list[str]:
         return [

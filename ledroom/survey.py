@@ -358,7 +358,11 @@ class Frame:
     n_avg: int = 1  # stationary frames averaged into this keyframe
 
 
-STILL_PX = 0.5  # camera counts as still when the mean corner motion stays under this, px
+# Camera counts as still when the mean corner motion stays under this, px. 2 px, not 0.5:
+# a hand-held camera jitters a few px, and at 0.5 only a camera resting on something passed
+# (one keyframe in a 3-minute Pi survey, 2026-12-12). The jitter that passes is not lost:
+# corner_sigma keeps it per keyframe, so a shaky keyframe weighs less in the solve.
+STILL_PX = 2.0
 STILL_S = 0.5  # ... for this long, s
 SIGMA_FLOOR_PX = 0.1  # the corner sigma of an averaged keyframe never goes below this, px
 MAX_SIGMA_ANGLE_DEG = 70.0  # 1/cos(view angle) is capped at this angle
@@ -401,7 +405,14 @@ class StillGate:
             self.win = []
             return None
         if self.win and set(self.win[-1][1]) != set(room):
-            self.win = []
+            # A marker that drops in or out for a frame should not restart the wait: keep
+            # the markers seen throughout, if two remain, and narrow the window to them.
+            common = set(self.win[-1][1]) & set(room)
+            if len(common) >= 2:
+                self.win = [(t0, {i: r[i] for i in common}, x) for t0, r, x in self.win]
+                room = {i: room[i] for i in common}
+            else:
+                self.win = []
         self.win.append((t, {i: np.asarray(c, float) for i, c in room.items()}, extra))
         while len(self.win) > 1 and not self._still():
             self.win.pop(0)  # drop the oldest until the rest is still
