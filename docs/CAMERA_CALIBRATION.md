@@ -68,9 +68,10 @@ noted.
 
 0. **Marker physical state.** Print at 100 percent scale (no "fit to page"; printers scale
    1-3 percent, and the whole survey scales with the marker size). Measure the black square's
-   side of each marker with the ruler to 1 mm and note it. Today only one global `size_m`
-   exists in `config/survey.toml` (mean of your measurements); per-marker sizes are not
-   implemented (logged as a gap). Stick markers flat: curled paper biases the corners, so tape
+   side of each marker with the ruler to 1 mm. Put the mean as the top-level `size_m` in
+   `config/survey.toml`, and a marker's own reading in its `[[marker]]` as `size_m = 0.148`
+   (survey, pose and track all use it; the written `markers.survey.toml` carries it). Stick
+   markers flat: curled paper biases the corners, so tape
    all four corners. Let the Kinect run at least 10 minutes before depth work: depth is
    reported to drift while it warms up (unverified: not measured here).
 1. **Lens calibration** (section 3), one per camera. Number: its RMS reprojection error in px

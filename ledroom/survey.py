@@ -219,6 +219,7 @@ class MarkerSpec:
     kind: str  # "wall", "floor" or "ceiling"
     yaw_deg: float
     coords: tuple[Coord, Coord, Coord]
+    size_m: float | None = None  # measured side of this marker; None = the survey's size_m
 
 
 @dataclass
@@ -228,6 +229,10 @@ class SurveySpec:
     shared: dict[str, float]  # shared unknowns with a starting guess
     markers: dict[int, MarkerSpec]
     rulers: list[Ruler] = field(default_factory=list)
+
+    def side(self, marker_id: int) -> float:
+        """Side of a printed room marker: its own ``size_m`` if measured, else the default."""
+        return self.markers[marker_id].size_m or self.size_m
 
 
 _EXPR = re.compile(r"^\s*([A-Za-z_]\w*)\s*(?:([+-])\s*([0-9.]+))?\s*$")
@@ -278,7 +283,11 @@ def load_survey(path: Path | str) -> SurveySpec:
                 raise ValueError(f"marker {m['id']}: check {axis!r} needs a given value")
             coords[a] = Coord(coords[a].value, coords[a].shared, free=True, check=True)
         markers[int(m["id"])] = MarkerSpec(
-            int(m["id"]), kind, float(m.get("yaw_deg", 0.0)), tuple(coords)
+            int(m["id"]),
+            kind,
+            float(m.get("yaw_deg", 0.0)),
+            tuple(coords),
+            float(m["size_m"]) if "size_m" in m else None,
         )
     rulers = []
     for r in data.get("ruler", []):
@@ -476,7 +485,7 @@ def _initial_guess(spec, cams, frames, pix_u):
     {frame: xyz}, shared {name: value}); frames that cannot be placed are left out.
     """
     sols = {  # (frame, marker) -> IPPE solutions
-        (f, i): _ippe(pix_u[f][i], cams[fr.camera].K, spec.size_m)
+        (f, i): _ippe(pix_u[f][i], cams[fr.camera].K, spec.side(i))
         for f, fr in enumerate(frames)
         for i in pix_u[f]
     }
@@ -636,7 +645,7 @@ class _Problem:
             ms, k = spec.markers[i], mpos[i]
             r, u, n = _base_axes(ms)
             right0.append(r), up0.append(u), n0.append(n)
-            self.half[k] = spec.size_m / 2.0
+            self.half[k] = spec.side(i) / 2.0
             for a, c in enumerate(ms.coords):
                 if c.free:
                     self.c_free[k, a] = npar
@@ -890,10 +899,14 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
         ms = spec.markers[i]
         phi = float(p[prob.phi_idx[k]])
         if ms.kind == "wall":
-            mk = Marker(i, tuple(map(float, cen[k])), "wall", ms.yaw_deg, math.degrees(phi))
+            mk = Marker(
+                i, tuple(map(float, cen[k])), "wall", ms.yaw_deg, math.degrees(phi), ms.size_m
+            )
         else:
             yaw = phi if ms.kind == "floor" else -phi
-            mk = Marker(i, tuple(map(float, cen[k])), ms.kind, math.degrees(yaw) % 360.0)
+            mk = Marker(
+                i, tuple(map(float, cen[k])), ms.kind, math.degrees(yaw) % 360.0, 0.0, ms.size_m
+            )
         markers[i] = mk
         sel = prob.o_m == k
         rms[i] = float(np.sqrt(np.mean(px_err[sel] ** 2)))
@@ -1308,6 +1321,8 @@ def markers_toml(result: SurveyResult, size_m: float) -> str:
         ]
         if m.roll_deg:
             out.append(f"roll_deg = {m.roll_deg:.2f}")
+        if m.size_m:
+            out.append(f"size_m = {m.size_m:.4f}")
     for i in result.unseen:
         out.append(f"# id {i}: never seen, not written")
     return "\n".join(out) + "\n"

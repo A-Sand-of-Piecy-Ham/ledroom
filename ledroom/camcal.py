@@ -65,6 +65,7 @@ class Marker:
     kind: str
     yaw_deg: float
     roll_deg: float = 0.0
+    size_m: float | None = None  # this marker's own side; None = the file's default size_m
 
 
 def marker_axes(marker: Marker) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -91,7 +92,7 @@ def marker_corners_world(marker: Marker, size_m: float) -> np.ndarray:
     """(4, 3) corners in OpenCV's order: top-left, top-right, bottom-right, bottom-left."""
     right, up, _ = marker_axes(marker)
     c = np.asarray(marker.center, dtype=float)
-    h = size_m / 2.0
+    h = (marker.size_m or size_m) / 2.0  # a printed marker's measured side beats the default
     return np.array(
         [
             c - right * h + up * h,
@@ -114,6 +115,7 @@ def load_markers(path: Path | str) -> tuple[float, dict[int, Marker]]:
             m["kind"],
             float(m.get("yaw_deg", 0.0)),
             float(m.get("roll_deg", 0.0)),
+            float(m["size_m"]) if "size_m" in m else None,
         )
         marker_axes(mk)  # validates kind
         markers[mk.id] = mk
@@ -321,7 +323,7 @@ def solve_pose(
     world = np.concatenate([marker_corners_world(markers[i], size_m) for i in ids])
     pix = np.concatenate([np.asarray(detections[i], dtype=np.float64).reshape(4, 2) for i in ids])
     if len(ids) == 1:
-        h = size_m / 2.0
+        h = (markers[ids[0]].size_m or size_m) / 2.0
         local = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
         ok, rvec, tvec = cv2.solvePnP(local, pix, K, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok:

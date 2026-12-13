@@ -380,3 +380,29 @@ def test_track_log_header_and_old_log_refused(tmp_path):
     mode.writer = None
     with pytest.raises(SystemExit):
         mode._log(found, None, 4.9, "saved", None)
+
+
+# --- size_m per marker ----------------------------------------------------------------------
+
+
+def test_per_marker_size_scales_corners_survey_and_roundtrips(tmp_path):
+    m = camcal.Marker(1, (0.0, 0.0, 1.0), "wall", 90.0, 0.0, 0.18)
+    assert np.ptp(camcal.marker_corners_world(m, 0.15)[:, 0]) + np.ptp(
+        camcal.marker_corners_world(m, 0.15)[:, 1]
+    ) == pytest.approx(0.18)
+    assert camcal.marker_corners_world(camcal.Marker(1, (0, 0, 1), "wall", 90.0), 0.15).shape == (
+        4,
+        3,
+    )
+    # survey: marker 3 is really 16 cm; frames are rendered from the true geometry
+    text = ts.EXAMPLE.read_text().replace("id = 3\n", "id = 3\nsize_m = 0.16\n", 1)
+    path = tmp_path / "s.toml"
+    path.write_text(text)
+    spec = survey.load_survey(path)
+    assert spec.side(3) == 0.16 and spec.side(0) == spec.size_m
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1))
+    assert res.markers[3].size_m == 0.16 and res.markers[0].size_m is None
+    out = tmp_path / "m.toml"
+    out.write_text(survey.markers_toml(res, spec.size_m))
+    _, loaded = camcal.load_markers(out)
+    assert loaded[3].size_m == 0.16 and loaded[0].size_m is None

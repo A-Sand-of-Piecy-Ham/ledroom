@@ -493,7 +493,7 @@ class SurveyMode(Mode):
         return head + self.report[:1]
 
     def sizes(self):
-        return {i: self.spec.size_m for i in self.spec.markers} | {
+        return {i: self.spec.side(i) for i in self.spec.markers} | {
             i: self.spec.source_size_m for i in SOURCE_IDS
         }
 
@@ -561,7 +561,7 @@ class PoseMode(Mode):
         ]
 
     def sizes(self):
-        return {i: self.size_m for i in self.markers}
+        return {i: m.size_m or self.size_m for i, m in self.markers.items()}
 
     def finish(self):
         p = self.pose
@@ -610,7 +610,9 @@ class TrackMode(Mode):
         self.temp_c = args.temp_c if args.temp_c is not None else _room_temperature(args.config)
 
     def sizes(self):
-        return {i: self.size_m for i in self.markers} | {i: self.tag_m for i in SOURCE_IDS}
+        return {i: m.size_m or self.size_m for i, m in self.markers.items()} | {
+            i: self.tag_m for i in SOURCE_IDS
+        }
 
     def _poll(self) -> dict | None:
         if self.args.no_status or time.time() - self.status_t < 0.25:
