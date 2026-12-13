@@ -60,6 +60,87 @@ the data fixes that value); `UNDETERMINED` lists ids or shared values over 0.5 m
 on hardware: the Kinect depth path (ctypes enums), and the survey on real frames; it is tested
 on rendered and synthetic views only (`tests/test_survey.py`).
 
+## Data to collect for the paper (no tape measure needed)
+
+Only a ~30 cm ruler is assumed. Do these in order; each gives one number or table for the
+accuracy section. Everything is appended to files under `config/` (gitignored) except where
+noted.
+
+0. **Marker physical state.** Print at 100 percent scale (no "fit to page"; printers scale
+   1-3 percent, and the whole survey scales with the marker size). Measure the black square's
+   side of each marker with the ruler to 1 mm and note it. Today only one global `size_m`
+   exists in `config/survey.toml` (mean of your measurements); per-marker sizes are not
+   implemented (logged as a gap). Stick markers flat: curled paper biases the corners, so tape
+   all four corners. Let the Kinect run at least 10 minutes before depth work: depth is
+   reported to drift while it warms up (unverified: not measured here).
+1. **Lens calibration** (section 3), one per camera. Number: its RMS reprojection error in px
+   (in `config/cameras/<name>.json`, `rms_px`) and the horizontal field of view.
+2. **Depth noise at 1, 2 and 3 m.** Aim the Kinect square at a flat wall at each distance
+   (distance does not need measuring; the tool reads it from the depth). At each:
+   `scripts/depth-noise --frames 100 --label wall-1m --plot noise.png`. Numbers: temporal
+   sigma (mm), spatial residual about a plane (mm), the survey's assumed sigma, valid
+   fraction, one row each in `config/depth_noise.csv`. The PNG compares the measured points
+   with the assumed `10 + 3 d^2` mm curve. For the registration offset, run it once with a
+   box or door frame in view: it prints the shift (dx, dy) in px between colour edges and
+   depth edges and a correlation peak; below 0.15 the scene had no usable depth steps.
+3. **Survey with the Kinect from 2-3 spots**, then the PS3 Eye walk (workflow steps 4 and 5).
+   It saves every keyframe's image and 16-bit depth under `config/survey_frames/<camera>/`. At
+   the end it writes `config/survey_report.txt`. Numbers: rms px, per-marker sigma (cm), the
+   depth bias (scale and offset with sigma), depth residuals by distance bin, and the fitted
+   `a + b d^2` sigma curve.
+4. **Cross-validation.** `python3 -m ledroom.survey resolve --cv 5` (also `--no-depth`,
+   `--intrinsics-dir`). It re-detects every saved image and re-solves, so a better lens
+   calibration later applies to old frames. Numbers: held-out reprojection RMS (px), held-out
+   depth RMS (mm), per-marker spread across folds (cm, with a jackknife sigma). The held-out
+   frames use only marker positions from the other folds, so this is a measure of predicting
+   unseen views, not of the pose fit. `camera-live --mode survey --cv 5` prints the same at
+   the end.
+5. **Second independent survey for repeatability.** Leave the markers where they are; walk
+   the room again from a different start with a separate keyframe file, `--keyframes config/survey_frames2.json
+   --write`, copy `markers.survey.toml` aside, then
+   `scripts/survey-compare first.toml second.toml`. Number: RMS and max 3-D difference in cm.
+   Independent errors would each be about this divided by sqrt(2).
+6. **Ruler checks.** Marker a's own side only tests the printed size (an input). Put two
+   markers close together (under 25 cm between chosen points), measure the span with the
+   ruler to 1 mm, and add to `config/survey.toml`:
+
+       [[ruler]]
+       name = "id1 to id5 centres"
+       a = 1
+       a_pt = "c"        # 0-3 is a corner, "c" the centre
+       b = 5
+       b_pt = "c"
+       length_m = 0.187
+       sigma_m = 0.001   # your reading error
+
+   The report prints predicted against measured with the difference in sigma units. Also
+   `check = ["z"]` on a marker whose height you trust (a marker on a door frame whose height
+   is a known standard, say) leaves that coordinate free and compares the solution with it.
+7. **Track static noise.** Put a source tag on the table, still, and
+   `scripts/camera-live --camera ps3eye --mode track --log static.csv --temp-c 21`. Each
+   CSV row carries the tag's position, its first-order sigma (from the camera pose fit and the
+   tag's detection noise; see `ledroom/trackerr.py` for the approximation), the camera
+   pose sigma, frame and status timestamps, the pose source (`markers` or `saved`; a saved
+   pose has no sigma) and the standard deviation of the tag's position over a sliding 5 s
+   window (`static_s*`). Numbers: the median `static_s*` is the measured noise; compare with
+   `sx sy sz`. If they differ by a factor of 2 or more, pass the measured corner noise as
+   `--px-sigma`.
+
+Not done: bootstrap intervals, soft planes/shared values, robust outlier gating, stationary
+keyframe integration, intrinsics refinement and the camera-to-array offset. They are in the
+log as gaps; the survey treats the walls and shared values as exact and the camera optical
+centre as the array centre, so state both as assumptions in the paper.
+
+**Why depth to colour is not calibrated from infrared.** Registered depth uses the factory
+registration, which ignores our own colour intrinsics, so depth can sit a few pixels off the
+colour pixel (`depth-noise` estimates this shift). Calibrating it properly needs the depth
+camera's own intrinsics, found from IR images of a board. The Kinect v1's video channel carries
+either colour or IR, never both, so the bridge would have to stop colour (and with it
+motion-watch and camera-live) while capturing IR, and the IR image is washed out by the
+projector's dot pattern unless it is covered. We use plane fits over each marker's interior
+(robust to a few pixels of shift) plus the depth scale and offset fitted in the survey, and
+report the measured shift instead.
+
 ## 1. Print
 
     uv run --with opencv-python-headless scripts/aruco-print out/
