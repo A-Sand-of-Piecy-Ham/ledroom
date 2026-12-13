@@ -521,3 +521,16 @@ def test_cluster_bootstrap_resamples_positions_and_gives_intervals():
     assert any("95%" in line for line in survey.format_bootstrap(b))
     one = survey.bootstrap_survey(spec, ts.CAMS, frames[:1], 3)
     assert one is None
+
+
+# --- G. coverage ----------------------------------------------------------------------------
+
+
+def test_coverage_counts_views_spread_and_flags_weak_markers():
+    spec = survey.load_survey(ts.EXAMPLE)
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1, single_17=True))
+    rows = {r.marker: r for r in survey.coverage(res)}
+    assert rows[17].keyframes == 1 and rows[17].spread_deg == 0.0 and rows[17].needs_more
+    assert rows[0].keyframes == res.n_keyframes[0] and rows[0].spread_deg > 0
+    text = "\n".join(survey.format_report(res))
+    assert "need more views" in text and "17" in text.split("need more views")[1]

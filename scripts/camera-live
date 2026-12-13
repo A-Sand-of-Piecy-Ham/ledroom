@@ -528,6 +528,8 @@ class SurveyMode(Mode):
         head = [f"survey {self.name}: {mine} keyframes, {len(room)} markers in view"]
         if self.rejected:
             head.append("rejected: " + ", ".join(f"{i} ({w})" for i, w in self.rejected.items()))
+        if self.last is not None:  # live coverage: which markers still need views
+            head += survey.format_coverage(survey.coverage(self.last), full=False)
         return head + self.report[:1]
 
     def sizes(self):

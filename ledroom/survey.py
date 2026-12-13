@@ -1232,7 +1232,76 @@ def format_report(result: SurveyResult) -> list[str]:
             f"  sigmas scaled by sqrt({result.variance_factor:.2f}): the residuals are larger "
             "than the assumed noise"
         )
+    lines += format_coverage(coverage(result))
     lines += _depth_lines(result) + _check_lines(result)
+    return lines
+
+
+COVER_SIGMA_M = 0.02  # a marker with a 3-D sigma above this wants more views
+COVER_SPREAD_DEG = 20.0  # ... or a spread of viewing directions below this
+
+
+@dataclass(frozen=True)
+class CoverageRow:
+    """How well one marker has been seen so far."""
+
+    marker: int
+    keyframes: int
+    spread_deg: float  # largest angle between two viewing directions (marker to camera)
+    sigma_m: float  # 3-D 1-sigma of the centre
+    needs_more: bool
+
+
+def coverage(result: SurveyResult) -> list[CoverageRow]:
+    """Per marker: keyframes, angular spread of the views, sigma; flags what needs more views.
+
+    Viewing directions come from the solved camera poses and the marker centre, so a marker
+    filmed ten times from one spot has ten keyframes and a spread of zero.
+    """
+    dirs: dict[int, list[np.ndarray]] = {}
+    for f, i, _, _ in result.obs_chi2:
+        pose = result.frame_poses[f]
+        if pose is None or i not in result.markers:
+            continue
+        v = -pose[0].T @ pose[1] - np.array(result.markers[i].center)
+        n = np.linalg.norm(v)
+        if n > 1e-9:
+            dirs.setdefault(i, []).append(v / n)
+    rows = []
+    for i in sorted(result.markers):
+        d = dirs.get(i, [])
+        spread = 0.0
+        for a in range(len(d)):
+            for b in range(a + 1, len(d)):
+                spread = max(spread, math.degrees(math.acos(min(1.0, max(-1.0, d[a] @ d[b])))))
+        sg = float(np.linalg.norm(result.sigma_m[i]))
+        rows.append(
+            CoverageRow(
+                i,
+                result.n_keyframes.get(i, len(d)),
+                spread,
+                sg,
+                sg > COVER_SIGMA_M or spread < COVER_SPREAD_DEG,
+            )
+        )
+    return rows
+
+
+def format_coverage(rows: list[CoverageRow], *, full: bool = True) -> list[str]:
+    """Coverage table (``full``) and the line naming the markers that need more views."""
+    lines = []
+    if full:
+        lines.append("  coverage: id  keyframes  view spread  sigma")
+        for r in rows:
+            lines.append(
+                f"    {r.marker:2d}  {r.keyframes:5d}  {r.spread_deg:8.0f} deg  "
+                f"{r.sigma_m * 100:6.1f} cm{'   needs more views' if r.needs_more else ''}"
+            )
+    need = [r.marker for r in rows if r.needs_more]
+    lines.append(
+        f"  need more views (sigma over {COVER_SIGMA_M * 100:.0f} cm or spread under "
+        f"{COVER_SPREAD_DEG:.0f} deg): {need if need else 'none'}"
+    )
     return lines
 
 
