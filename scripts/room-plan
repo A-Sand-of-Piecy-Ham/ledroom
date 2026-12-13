@@ -27,6 +27,7 @@ from matplotlib.patches import Ellipse, Polygon, Wedge
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ledroom import camcal  # noqa: E402
+from ledroom.survey import load_walls  # noqa: E402
 
 WEDGE_RANGE_M = 1.5
 KIND_COLOUR = {"wall": "black", "floor": "tab:green", "ceiling": "tab:blue"}
@@ -86,6 +87,16 @@ def main() -> None:
     if room.exists():
         data = tomllib.loads(room.read_text())
         arrays, led_path = data.get("array", []), data.get("leds", {}).get("path", [])
+        if data.get("wall_frame"):  # tape distances: place them on the fitted walls, as load_config
+            wf = load_walls(args.config / "markers.toml")
+            if wf is None:
+                sys.exit(f"wall_frame: {args.config / 'markers.toml'} has no [walls] table")
+            arrays = [
+                {**a, "position": wf.point(*a["position"]),
+                 "facing_deg": a.get("facing_deg", 0.0) + wf.turn_deg(a.get("wall", ""))}
+                for a in arrays
+            ]  # fmt: skip
+            led_path = [wf.point(*p) for p in led_path]
     for a in arrays:
         x, y = a["position"]
         f = math.radians(a.get("facing_deg", 0.0))
