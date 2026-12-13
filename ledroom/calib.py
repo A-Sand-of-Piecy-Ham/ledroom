@@ -194,6 +194,53 @@ def run_calibration(
     """
     import cv2
 
+    n = cfg.leds.count
+    try:
+        uv, off = capture_track(cfg, device, level, settle_s)
+    except RuntimeError as e:
+        print(e)
+        return 1
+    seen = int((~np.isnan(uv[:, 0])).sum())
+    print(f"seen {seen} of {n} LEDs")
+    if seen < n / 2:
+        print(
+            "fewer than half of the LEDs were found: check that the camera sees the whole "
+            "strip, and the exposure, gain (v4l2-ctl --list-ctrls), level and room light"
+        )
+        return 1
+    corners = find_corners(uv, len(cfg.leds.path) - 2)
+    led_xy = positions_from_corners(cfg.leds.path, n, corners)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    save_map(out, led_xy, uv)
+
+    img = off.copy() if off.ndim == 3 else cv2.cvtColor(off, cv2.COLOR_GRAY2BGR)
+    filled = _fill_track(uv)
+    for i in range(0, n, 10):
+        if not np.isnan(uv[i, 0]):
+            pt = (int(round(uv[i, 0])), int(round(uv[i, 1])))
+            cv2.circle(img, pt, 2, (0, 255, 0), -1)
+            cv2.putText(img, str(i), pt, cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 255), 1)
+    for c in corners:
+        pt = (int(round(filled[c, 0])), int(round(filled[c, 1])))
+        cv2.circle(img, pt, 10, (0, 0, 255), 2)
+    png = str(Path(out).with_suffix(".png"))
+    cv2.imwrite(png, img)
+    print(f"corner LEDs: {corners}")
+    print(f"wrote {out} and {png}")
+    return 0
+
+
+def capture_track(
+    cfg, device: str = "/dev/video9", level: int = 80, settle_s: float = 0.12
+) -> tuple[np.ndarray, np.ndarray]:
+    """Steps 1 to 3 of `run_calibration`: (uv (count, 2) with NaN for unseen LEDs, off frame).
+
+    Hardware. Sets the camera's manual exposure, takes the dark reference, lights
+    each LED in turn. Raises RuntimeError (message ready to print) when the camera
+    cannot be set up or opened. Leaves the strip dark and the camera released.
+    """
+    import cv2
+
     from .ddp import DdpSender
 
     n = cfg.leds.count
@@ -207,12 +254,10 @@ def run_calibration(
                     ["v4l2-ctl", "-d", device, "-c", ctl], check=True, capture_output=True
                 )
         except (OSError, subprocess.CalledProcessError) as e:
-            print(f"cannot set camera controls with v4l2-ctl: {e}")
-            return 1
+            raise RuntimeError(f"cannot set camera controls with v4l2-ctl: {e}") from e
         cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
         if not cap.isOpened():
-            print(f"cannot open camera {device}")
-            return 1
+            raise RuntimeError(f"cannot open camera {device}")
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # a hint; V4L2 may keep its 4 buffers
 
         def grab():
@@ -244,35 +289,7 @@ def run_calibration(
             if (i + 1) % 50 == 0:
                 print(f"{i + 1}/{n} LEDs done")
         sender.send(dark)
-
-        seen = int((~np.isnan(uv[:, 0])).sum())
-        print(f"seen {seen} of {n} LEDs")
-        if seen < n / 2:
-            print(
-                "fewer than half of the LEDs were found: check that the camera sees the whole "
-                "strip, and the exposure, gain (v4l2-ctl --list-ctrls), level and room light"
-            )
-            return 1
-        corners = find_corners(uv, len(cfg.leds.path) - 2)
-        led_xy = positions_from_corners(cfg.leds.path, n, corners)
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        save_map(out, led_xy, uv)
-
-        img = off.copy() if off.ndim == 3 else cv2.cvtColor(off, cv2.COLOR_GRAY2BGR)
-        filled = _fill_track(uv)
-        for i in range(0, n, 10):
-            if not np.isnan(uv[i, 0]):
-                pt = (int(round(uv[i, 0])), int(round(uv[i, 1])))
-                cv2.circle(img, pt, 2, (0, 255, 0), -1)
-                cv2.putText(img, str(i), pt, cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 255), 1)
-        for c in corners:
-            pt = (int(round(filled[c, 0])), int(round(filled[c, 1])))
-            cv2.circle(img, pt, 10, (0, 0, 255), 2)
-        png = str(Path(out).with_suffix(".png"))
-        cv2.imwrite(png, img)
-        print(f"corner LEDs: {corners}")
-        print(f"wrote {out} and {png}")
-        return 0
+        return uv, off
     finally:
         try:
             sender.send(dark)
@@ -280,3 +297,134 @@ def run_calibration(
             sender.close()
             if cap is not None:
                 cap.release()
+
+
+def _api(port_url: str, body: dict | None = None) -> dict | None:
+    """GET (or POST body as JSON) a ledroom API url; None when the service does not answer."""
+    import urllib.request
+
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(port_url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return json.loads(resp.read().decode())
+    except (OSError, ValueError):
+        return None
+
+
+def _grab_pose(device: str, intr, markers, size_m: float):
+    """Open the camera as it is (automatic exposure) and return a Pose with rvec, or None."""
+    import cv2
+
+    from . import camcal
+
+    cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        print(f"cannot open camera {device}")
+        return None
+    try:
+        for k in range(150):
+            ok, frame = cap.read()
+            if not ok or k < 15:  # the first frames are before the exposure settles
+                continue
+            det = camcal.detect_room_markers(frame)
+            if not det:
+                continue
+            try:
+                pose = camcal.solve_pose(det, markers, size_m, intr.K, intr.dist)
+            except ValueError:
+                continue
+            if pose.rvec is not None:
+                return pose
+        return None
+    finally:
+        cap.release()
+
+
+def run_wall_calibration(
+    cfg,
+    device: str,
+    camera: str,
+    markers_path,
+    walls: tuple[int, int],
+    out: str,
+    z_range: tuple[float, float] | None = None,
+    pitch: float | None = None,
+    level: int = 80,
+) -> int:
+    """`ledroom calibrate --walls A,B`: fit the strip to two surveyed walls (M17).
+
+    Hardware; never called by tests (checked by the owner). The camera must not move
+    after the pose is taken. Returns 1 without writing when the fit fails or rms > 5 px.
+    """
+    import cv2
+
+    from . import camcal, stripfit
+
+    n = cfg.leds.count
+    size_m, markers = camcal.load_markers(markers_path)
+    if any(w not in markers for w in walls):
+        print(f"markers {walls} are not both in {markers_path}")
+        return 1
+    try:
+        wall_a, wall_b = (stripfit.wall_from_marker(markers[w]) for w in walls)
+    except ValueError as e:
+        print(e)
+        return 1
+    intr = camcal.load_intrinsics(camcal.CONFIG_DIR / "cameras" / f"{camera}.json")
+    pose = _grab_pose(device, intr, markers, size_m)
+    if pose is None:
+        print("no pose: the camera did not see a known room marker (is it in view and lit?)")
+        return 1
+    R = cv2.Rodrigues(np.array(pose.rvec))[0]
+    t = np.array(pose.tvec)
+    if z_range is None:
+        z_range = tuple(sorted(markers[w].center[2] for w in walls))
+
+    base = "http://localhost:8437/api"
+    status = _api(f"{base}/status")
+    previous = None if status is None else status.get("mode")
+    if status is not None:
+        _api(f"{base}/mode", {"mode": "external"})
+    try:
+        try:
+            uv, off = capture_track(cfg, device, level, 0.12)
+        except RuntimeError as e:
+            print(e)
+            return 1
+    finally:
+        if previous is not None:
+            _api(f"{base}/mode", {"mode": previous})
+
+    try:
+        fit = stripfit.fit_strip(uv, R, t, intr.K, intr.dist, wall_a, wall_b, z_range, pitch=pitch)
+    except ValueError as e:
+        print(f"fit failed: {e}")
+        return 1
+    m = fit.model
+    print(
+        f"first={m.first} z={m.z:.3f} i_corner={m.i_corner:.1f} pitch={m.pitch * 1000:.2f} mm "
+        f"length={m.pitch * (n - 1):.2f} m rms={fit.rms_px:.2f} px used={fit.n_used}/{fit.n_seen}"
+    )
+    path = [[round(v, 3) for v in p] for p in stripfit.strip_path(m, n)]
+    print(f"path = {path}")
+    if fit.rms_px > 5.0:
+        print("rms over 5 px: not writing the map")
+        return 1
+    pts = stripfit.strip_points(m, n)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    save_map(out, pts[:, :2], uv)
+
+    img = off.copy() if off.ndim == 3 else cv2.cvtColor(off, cv2.COLOR_GRAY2BGR)
+    for i in range(n):
+        if not np.isnan(uv[i, 0]):
+            color = (0, 255, 0) if fit.inliers[i] else (0, 0, 255)
+            cv2.circle(img, (int(round(uv[i, 0])), int(round(uv[i, 1]))), 2, color, -1)
+    proj = stripfit.project(pts, R, t, intr.K, intr.dist)
+    for i in range(0, n, 10):
+        if not np.isnan(proj[i, 0]):
+            cv2.circle(img, (int(round(proj[i, 0])), int(round(proj[i, 1]))), 4, (255, 128, 0), 1)
+    png = str(Path(out).with_suffix(".png"))
+    cv2.imwrite(png, img)
+    print(f"wrote {out} and {png}")
+    return 0

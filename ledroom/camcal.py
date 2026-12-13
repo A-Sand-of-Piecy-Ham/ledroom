@@ -267,6 +267,8 @@ class Pose:
     pitch_deg: float  # optical axis elevation, positive up
     reproj_px: float  # mean reprojection error over all corners used
     marker_ids: tuple[int, ...]
+    rvec: tuple[float, float, float] | None = None  # OpenCV room->camera rotation vector
+    tvec: tuple[float, float, float] | None = None  # OpenCV room->camera translation
 
     def mic_array(self, offset: ArrayOffset | None = None) -> tuple[tuple[float, float], float]:
         """(position, facing_deg) to put in room.toml: the optical axis is broadside.
@@ -458,23 +460,32 @@ def solve_pose(
     proj, _ = cv2.projectPoints(world, cv2.Rodrigues(R)[0], t, K, dist)
     err = float(np.linalg.norm(proj.reshape(-1, 2) - pix, axis=1).mean())
     pos, yaw, pitch = _pose_from_rt(R, t)
-    return Pose((float(pos[0]), float(pos[1]), float(pos[2])), yaw, pitch, err, tuple(ids))
+    rv = cv2.Rodrigues(R)[0].reshape(3)
+    return Pose(
+        (float(pos[0]), float(pos[1]), float(pos[2])),
+        yaw,
+        pitch,
+        err,
+        tuple(ids),
+        tuple(float(v) for v in rv),
+        tuple(float(v) for v in np.asarray(t).reshape(3)),
+    )
 
 
 def save_pose(path: Path | str, name: str, pose: Pose) -> None:
     mic_pos, facing = pose.mic_array()
-    _write_json(
-        path,
-        {
-            "name": name,
-            "position": list(pose.position),
-            "yaw_deg": pose.yaw_deg,
-            "pitch_deg": pose.pitch_deg,
-            "reproj_px": pose.reproj_px,
-            "marker_ids": list(pose.marker_ids),
-            "room_toml": {"position": list(mic_pos), "facing_deg": facing},
-        },
-    )
+    doc = {
+        "name": name,
+        "position": list(pose.position),
+        "yaw_deg": pose.yaw_deg,
+        "pitch_deg": pose.pitch_deg,
+        "reproj_px": pose.reproj_px,
+        "marker_ids": list(pose.marker_ids),
+        "room_toml": {"position": list(mic_pos), "facing_deg": facing},
+    }
+    if pose.rvec is not None and pose.tvec is not None:
+        doc["rvec"], doc["tvec"] = list(pose.rvec), list(pose.tvec)
+    _write_json(path, doc)
 
 
 def load_pose(path: Path | str) -> Pose:
@@ -485,6 +496,8 @@ def load_pose(path: Path | str) -> Pose:
         float(d["pitch_deg"]),
         float(d["reproj_px"]),
         tuple(d["marker_ids"]),
+        tuple(float(v) for v in d["rvec"]) if "rvec" in d else None,
+        tuple(float(v) for v in d["tvec"]) if "tvec" in d else None,
     )
 
 

@@ -277,3 +277,15 @@ value = 2
 estimate = "40k, 15 calls"
 test = ["uv run pytest -q --tb=short tests/test_m7_api.py"]
 status = ""
+
+[[milestone]]
+id = "M17"
+what = "Strip wall fit: LED room positions from the camera pose and the two surveyed walls"
+needs = ["M11", "M6", "M7"]
+tier = "T2"
+effort = "medium"
+value = 1
+estimate = "90k, 40 calls"   # M11-sized geometry plus a hardware path
+stub_tag = "M17"
+test = ["uv run pytest -q --tb=short tests/test_m17_stripfit.py tests/test_m11_calib.py tests/test_m6_app.py tests/test_m7_api.py"]
+status = "done"
