@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# One-time setup of the Kinect bridge on the Pi (run there, from ~/ledroom, as the Pi user).
+# Replaces by hand: apt install, three config files, depmod, systemd unit, service start.
+#
+#   scripts/setup-kinect-bridge            install and start
+#   scripts/setup-kinect-bridge --revert   undo: back to the kernel gspca_kinect driver
+#
+# Needs sudo. Installs libfreenect, the headers of the running kernel and v4l2loopback-dkms
+# (dkms builds the module against those headers). Does not touch ledroom.service.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "${1:-}" = "--revert" ]; then
+  sudo systemctl disable --now kinect-bridge.service || true
+  sudo rm -f /etc/modprobe.d/blacklist-gspca-kinect.conf /etc/modules-load.d/v4l2loopback.conf \
+    /etc/modprobe.d/v4l2loopback.conf /etc/systemd/system/kinect-bridge.service
+  sudo systemctl daemon-reload
+  sudo modprobe -r v4l2loopback || true
+  sudo modprobe gspca_kinect
+  echo "reverted: motion-watch needs --device 8 again (edit deploy/motion-watch.service)"
+  exit 0
+fi
+
+sudo apt-get install -y libfreenect0.5t64 libfreenect-dev "linux-headers-$(uname -r)" v4l2loopback-dkms
+sudo install -m 644 deploy/v4l2loopback.conf /etc/modprobe.d/v4l2loopback.conf
+sudo install -m 644 deploy/blacklist-gspca-kinect.conf /etc/modprobe.d/blacklist-gspca-kinect.conf
+sudo install -m 644 deploy/v4l2loopback-load.conf /etc/modules-load.d/v4l2loopback.conf
+sudo install -m 644 deploy/kinect-bridge.service /etc/systemd/system/kinect-bridge.service
+sudo systemctl daemon-reload
+sudo systemctl stop motion-watch.service kinect-bridge.service 2>/dev/null || true
+sudo modprobe -r gspca_kinect 2>/dev/null || true
+sudo modprobe -r v4l2loopback 2>/dev/null || true  # reload so the options file takes effect
+sudo modprobe v4l2loopback
+sudo systemctl enable --now kinect-bridge.service
+sudo systemctl restart motion-watch.service
+sleep 3
+systemctl is-active kinect-bridge.service motion-watch.service
+ls -l /dev/video40 /dev/video41 /dev/video42 /dev/shm/kinect-depth

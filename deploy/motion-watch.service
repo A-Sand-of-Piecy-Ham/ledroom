@@ -1,7 +1,7 @@
 [Unit]
 Description=ledroom motion watcher: sleep the lights when the room is still, scare on wake
-After=ledroom.service
-Wants=ledroom.service
+After=ledroom.service kinect-bridge.service
+Wants=ledroom.service kinect-bridge.service
 
 [Service]
 Type=simple

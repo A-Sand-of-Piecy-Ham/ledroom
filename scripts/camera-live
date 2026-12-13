@@ -21,10 +21,13 @@ track: source tags (ids 20-25, side source_size_m from the survey file) in the r
   camera roll assumed). --log appends t, tag, x, y, z and the service's bearing fields (from
   http://localhost:8437/api/status, if reachable) to a CSV.
 
-Kinect depth needs libfreenect_sync (ledroom/_freenect.py), which needs the kernel's gspca_kinect
-driver unbound. Without it the Kinect runs RGB-only through V4L2 and the survey gets no depth.
-`--driver-help` prints the commands to switch; this script never runs them (they need sudo and
-stop motion-watch, which holds /dev/video8).
+Kinect sources, tried in this order (the first line printed says which one is in use):
+  1. the bridge: colour from the v4l2loopback device, registered depth from /dev/shm
+     (scripts/kinect-bridge service, ledroom/kinect_shm.py); motion-watch can run alongside;
+  2. direct libfreenect (ledroom/_freenect.py); needs gspca_kinect unloaded and the bridge and
+     motion-watch stopped, because only one process can own the camera;
+  3. V4L2 colour only (the loopback if it exists, else the kernel driver at /dev/video8): no depth.
+`--driver-help` prints how to check the bridge; this script never runs commands that need sudo.
 """
 
 import argparse
@@ -45,25 +48,25 @@ from ledroom import camcal, survey  # noqa: E402
 PORT = 8438
 STATUS_URL = "http://localhost:8437/api/status"
 SOURCE_IDS = range(20, 26)  # tags on the sound sources, apart from the room markers
-DEVICES = {"kinect": "/dev/video8", "ps3eye": "/dev/video9"}
+KINECT_LOOPBACK = "/dev/video41"  # written by kinect-bridge (video40 is motion-watch's)
+KINECT_GSPCA = "/dev/video8"  # the kernel driver's node, when the bridge is not set up
+DEVICES = {"kinect": KINECT_LOOPBACK, "ps3eye": "/dev/video9"}
+BRIDGE_MAX_AGE_S = 2.0  # a depth frame older than this means the bridge is not running
 NAMES = {"kinect": "kinect", "ps3eye": "eye"}  # config/cameras/<name>.json, room.toml array
 HFOV_GUESS = {"kinect": 57.0, "eye": 75.0}  # used only when no intrinsics file exists
 MIN_SHIFT_PX = 40.0  # keyframes of one camera must differ by this much (mean corner shift)
 
 DRIVER_HELP = """\
-Switching the Kinect camera between V4L2 (motion-watch) and libfreenect (depth). Run these
-yourself on the Pi; this script never does. The Kinect's microphones are a separate USB device
-and keep working.
+The Kinect camera is owned by the kinect-bridge service (libfreenect); nothing to switch. Check
+it on the Pi:
 
-  to libfreenect (camera-live with depth):
-    sudo systemctl stop motion-watch
-    sudo modprobe -r gspca_kinect
-    sudo apt install libfreenect0.5t64 libfreenect-dev      # once
-  back to V4L2:
-    sudo modprobe gspca_kinect
-    sudo systemctl start motion-watch
+    systemctl status kinect-bridge          # active, "published N frames" in its journal
+    ls -l /dev/video40 /dev/shm/kinect-depth
+    python3 -c "from ledroom.kinect_shm import DepthReader as R; print(R().age_s())"  # < 1 s
 
-The PS3 Eye (/dev/video9) needs none of this; motion-watch does not use it.
+First-time setup: scripts/setup-kinect-bridge. Back to the kernel gspca_kinect driver (no depth):
+scripts/setup-kinect-bridge --revert, then run motion-watch with --device 8. The PS3 Eye
+(/dev/video9) needs none of this.
 """
 
 
@@ -154,6 +157,34 @@ class V4L2Source(Source):
         self.cap.release()
 
 
+class BridgeSource(Source):
+    """Colour from the bridge's v4l2loopback device, depth from its shared-memory file."""
+
+    has_depth = True
+
+    def __init__(self, device: str = KINECT_LOOPBACK):
+        from ledroom.kinect_shm import DepthReader
+
+        self.depth = DepthReader()
+        age = self.depth.age_s()
+        if age is None or age > BRIDGE_MAX_AGE_S:
+            raise OSError("kinect-bridge is not publishing depth (/dev/shm/kinect-depth)")
+        self.cap = camcal._open_capture(device)
+
+    def read(self):
+        ok, frame = self.cap.read()
+        if not ok:
+            return None, None
+        got = self.depth.read()
+        # The loopback and the shm file are separate streams: use the depth only if fresh.
+        fresh = got is not None and time.time() - got[2] < BRIDGE_MAX_AGE_S
+        return to_bgr(frame), (got[0] if fresh else None)
+
+    def close(self):
+        self.cap.release()
+        self.depth.close()
+
+
 class KinectSource(Source):
     has_depth = True
 
@@ -177,10 +208,20 @@ def open_source(args) -> Source:
         return VideoSource(args.video)
     if args.camera == "kinect":
         try:
-            return KinectSource()
+            src = BridgeSource()
+            print("kinect: colour from the loopback, depth from kinect-bridge (shared memory)")
+            return src
+        except (OSError, SystemExit) as e:
+            print(f"kinect bridge unavailable: {e}")
+        try:
+            src = KinectSource()
+            print("kinect: direct libfreenect (colour + depth), camera owned by this process")
+            return src
         except OSError as e:
-            print(f"kinect depth unavailable: {e}\n-> falling back to V4L2 colour only, no depth.")
-            print(DRIVER_HELP)
+            print(f"kinect libfreenect unavailable: {e}")
+        device = KINECT_LOOPBACK if Path(KINECT_LOOPBACK).exists() else KINECT_GSPCA
+        print(f"kinect: V4L2 colour only from {device}, no depth.\n{DRIVER_HELP}")
+        return V4L2Source(device)
     return V4L2Source(DEVICES.get(args.camera, args.camera))
 
 
@@ -611,7 +652,7 @@ def main(argv=None) -> int:
     args.keyframes = args.keyframes or str(args.config / "survey_frames.json")
     name = args.name or NAMES.get(args.camera) or Path(args.camera).name
     if args.camera == "kinect" and not (args.image or args.video):
-        print("Kinect: depth via libfreenect_sync; `--driver-help` lists the driver commands.")
+        print("Kinect: depth from kinect-bridge if running; `--driver-help` says how to check it.")
 
     src = open_source(args)
     hub = Hub()

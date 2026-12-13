@@ -21,18 +21,17 @@ are solved. Code: `ledroom/survey.py`, tool: `scripts/camera-live`.
    that differs from the room (the file is gitignored).
 3. **Lens calibration, once per camera** (section 3): `camcal intrinsics` for `kinect` and for
    `eye`. Without it camera-live guesses a field of view and every position is rough.
-4. **Survey with the Kinect (it has depth).** Depth needs libfreenect, which is not installed
-   on the Pi as of 2026-12-12: `scripts/camera-live --driver-help` prints the commands
-   (`apt install libfreenect0.5t64 libfreenect-dev`, stop `motion-watch`, unload
-   `gspca_kinect`). Run them yourself; the tool never does. Then
+4. **Survey with the Kinect (it has depth).** Depth comes from the `kinect-bridge` service
+   (section "Kinect bridge" below), running since 2026-12-12; nothing to stop or switch, and
+   `motion-watch` keeps running. Then
    `scripts/camera-live --camera kinect --mode survey --write` and open `http://smallpi:8438/`.
    Walk the camera slowly along each wall, the floor and the ceiling markers, so that every view
    shows two or more markers and neighbouring views share a marker. Each view must show a wall
    marker (floor and ceiling markers alone cannot fix the orientation and are dropped). It
    prints the solution every 3 keyframes: stop when every sigma is a few cm and no id is flagged
-   UNDETERMINED. Ctrl-C solves once more and writes `config/markers.survey.toml`. Without
-   libfreenect, the same command runs RGB-only through V4L2 (stop `motion-watch` first): it
-   still solves, with looser sigma.
+   UNDETERMINED. Ctrl-C solves once more and writes `config/markers.survey.toml`. Without the
+   bridge, the same command runs RGB-only (the first line it prints says which source it
+   found): it still solves, with looser sigma.
 5. **Survey with the PS3 Eye.** `scripts/camera-live --camera ps3eye --mode survey --write`.
    It adds its frames to `config/survey_frames.json` (the Kinect's are kept), so the solution
    uses both cameras. Aim for views that connect marker groups the Kinect saw apart.
@@ -47,8 +46,8 @@ are solved. Code: `ledroom/survey.py`, tool: `scripts/camera-live`.
    service, then `scripts/camera-live --camera ps3eye --mode track --log run.csv`. Each row is
    the tag's room position and the service's bearing per array, so the DOA error can be
    computed against the camera's position. Needs a fresh pose for that camera (step 7).
-9. **Driver switching.** Only the Kinect camera needs it (libfreenect for depth, V4L2 for
-   `motion-watch`): `scripts/camera-live --driver-help`. The PS3 Eye needs nothing.
+9. **Driver switching.** None any more: the bridge owns the Kinect camera (section "Kinect
+   bridge" below). The PS3 Eye needs nothing.
 
 **Send back:** `config/markers.survey.toml`, `config/survey_frames.json`, the text of the last
 survey report (rms px, shared values with sigma, any UNDETERMINED line), `plan.png`,
@@ -126,6 +125,31 @@ prints the share of the floor seen by two cameras and the share with quality 0.7
 `/dev/video8` Xbox NUI Camera (Kinect RGB); `/dev/video9` "USB Camera-B4.09.24.1" (PS3 Eye,
 raw Bayer GRBG). Checked read-only on 2026-12-12: OpenCV (V4L2) opens `/dev/video9` and
 returns a colour frame, shape (480, 640, 3); the driver negotiates YUYV and cv2 converts, so no
-demosaic is needed (camera-live demosaics only if a 2-D frame arrives). `/dev/video8` cannot be
-opened while `motion-watch` holds it. libfreenect is not installed on the Pi. Other nodes are
-the CSI and codec devices.
+demosaic is needed (camera-live demosaics only if a 2-D frame arrives). Other nodes are
+the CSI and codec devices; `/dev/video20-35` are the Pi 5's pispbe. Since the Kinect bridge
+(below) the Kinect colour image is at `/dev/video40-42` and `/dev/video8` no longer exists.
+
+## Kinect bridge (2026-12-12)
+
+One process, `scripts/kinect-bridge` (service `kinect-bridge`), owns the Kinect camera through
+libfreenect and republishes it, so several programs can read it at once:
+
+| Output | Where | Readers |
+|---|---|---|
+| colour BGR24 640x480 | v4l2loopback `/dev/video40` (motion-watch), `41` (camera-live), `42` (spare) | `cv2.VideoCapture(path, CAP_V4L2)` |
+| registered depth, uint16 mm, aligned to colour, 0 = no reading | `/dev/shm/kinect-depth`, layout in `ledroom/kinect_shm.py` | `kinect_shm.DepthReader().read()` gives (depth, frame counter, time) |
+
+One loopback device per reader: v4l2loopback 0.15 lets only one capture opener set the format
+and cv2 always does, so a second cv2 reader of one device fails with EBUSY. Take `/dev/video42`
+(or add devices in `deploy/v4l2loopback.conf`) for anything new.
+
+**Check it:** `systemctl status kinect-bridge` (the journal prints the frame rate every 30 s,
+about 15/s); `python3 -c "from ledroom.kinect_shm import DepthReader as R; print(R().age_s())"`
+from `~/ledroom` prints under 1 s; `scripts/camera-live --camera kinect ...` prints which
+source it found (bridge, direct libfreenect, V4L2 colour only). The microphones are a separate
+USB audio device and keep working (checked 2026-12-12: ledroom's levels kept moving).
+
+**Set up on a fresh Pi:** `scripts/setup-kinect-bridge` (apt packages, the config files from
+`deploy/`: v4l2loopback options and load-at-boot, a blacklist of `gspca_kinect`, the service).
+**Revert to the kernel driver (colour only, no depth):** `scripts/setup-kinect-bridge --revert`,
+then start `scripts/motion-watch --device 8`.
