@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" font-family="Helvetica, Arial, sans-serif" font-size="13">
+  <!-- F1: ledroom system architecture. Sources: docs/DESIGN.md data flow, ledroom/app.py,
+       ledroom/api.py, deploy-pi services. Edit freely; this is a paper figure, not code. -->
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <style>
+      .dev { fill: #eef4ff; stroke: #2a6df4; stroke-width: 1.5; }
+      .pi  { fill: #f7f7f7; stroke: #555; stroke-width: 1.5; }
+      .mod { fill: #fff; stroke: #888; stroke-width: 1.2; }
+      .net { fill: #fff6e5; stroke: #d08a00; stroke-width: 1.5; }
+      .t   { fill: #111; }
+      .s   { fill: #555; font-size: 11px; }
+      .h   { fill: #111; font-weight: bold; font-size: 14px; }
+      .ln  { stroke: #333; stroke-width: 1.4; fill: none; marker-end: url(#a); }
+      .lnd { stroke: #333; stroke-width: 1.4; fill: none; marker-end: url(#a); stroke-dasharray: 5 4; }
+    </style>
+  </defs>
+
+  <rect width="960" height="560" fill="#fff"/>
+
+  <!-- sensors -->
+  <rect class="dev" x="20" y="70" width="170" height="62" rx="8"/>
+  <text class="h" x="32" y="94">Kinect v1</text>
+  <text class="s" x="32" y="112">4 mics, 16 kHz (USB audio)</text>
+  <text class="s" x="32" y="126">+ RGB-D camera</text>
+
+  <rect class="dev" x="20" y="160" width="170" height="62" rx="8"/>
+  <text class="h" x="32" y="184">PS3 Eye</text>
+  <text class="s" x="32" y="202">4 mics, 16 kHz (USB audio)</text>
+  <text class="s" x="32" y="216">+ camera (calibration)</text>
+
+  <rect class="dev" x="20" y="400" width="170" height="62" rx="8"/>
+  <text class="h" x="32" y="424">3.5" touch panel</text>
+  <text class="s" x="32" y="442">SPI hat, 480×320</text>
+  <text class="s" x="32" y="456">Chromium kiosk</text>
+
+  <!-- Pi -->
+  <rect class="pi" x="230" y="40" width="470" height="480" rx="10"/>
+  <text class="h" x="246" y="64">Raspberry Pi 5 (ledroom.service, 40 frames/s)</text>
+
+  <rect class="mod" x="250" y="82" width="150" height="46" rx="6"/>
+  <text class="t" x="262" y="102">capture</text>
+  <text class="s" x="262" y="118">ALSA ring buffers</text>
+
+  <rect class="mod" x="250" y="150" width="150" height="56" rx="6"/>
+  <text class="t" x="262" y="170">features</text>
+  <text class="s" x="262" y="186">FFT bands, onset,</text>
+  <text class="s" x="262" y="199">clap (spectral flatness)</text>
+
+  <rect class="mod" x="250" y="226" width="150" height="56" rx="6"/>
+  <text class="t" x="262" y="246">doa (per array)</text>
+  <text class="s" x="262" y="262">SRP-PHAT bearing</text>
+  <text class="s" x="262" y="275">+ sharpness gate</text>
+
+  <rect class="mod" x="250" y="302" width="150" height="56" rx="6"/>
+  <text class="t" x="262" y="322">locate</text>
+  <text class="s" x="262" y="338">ray intersection</text>
+  <text class="s" x="262" y="351">+ tracker → (x, y)</text>
+
+  <rect class="mod" x="430" y="150" width="120" height="56" rx="6"/>
+  <text class="t" x="442" y="170">effects</text>
+  <text class="s" x="442" y="186">13 modes, per-LED</text>
+  <text class="s" x="442" y="199">room positions</text>
+
+  <rect class="mod" x="430" y="226" width="120" height="56" rx="6"/>
+  <text class="t" x="442" y="246">current limit</text>
+  <text class="s" x="442" y="262">7 A software cap</text>
+
+  <rect class="mod" x="430" y="302" width="120" height="46" rx="6"/>
+  <text class="t" x="442" y="322">DDP sender</text>
+  <text class="s" x="442" y="338">UDP 4048</text>
+
+  <rect class="mod" x="580" y="82" width="104" height="46" rx="6"/>
+  <text class="t" x="590" y="102">calibration</text>
+  <text class="s" x="590" y="118">ArUco survey</text>
+
+  <rect class="mod" x="580" y="150" width="104" height="56" rx="6"/>
+  <text class="t" x="590" y="170">LED map</text>
+  <text class="s" x="590" y="186">300 LED (x, y)</text>
+  <text class="s" x="590" y="199">from camera scan</text>
+
+  <rect class="mod" x="250" y="400" width="200" height="62" rx="6"/>
+  <text class="t" x="262" y="420">HTTP API (stdlib, thread)</text>
+  <text class="s" x="262" y="436">GET /api/status, /api/config</text>
+  <text class="s" x="262" y="450">POST /api/mode, /api/hal</text>
+
+  <rect class="mod" x="480" y="400" width="200" height="62" rx="6"/>
+  <text class="t" x="492" y="420">voice + HAL sequence</text>
+  <text class="s" x="492" y="436">Vosk phrase spotter</text>
+  <text class="s" x="492" y="450">HAT speaker (I2S DAC)</text>
+
+  <!-- network / actuators -->
+  <rect class="net" x="740" y="280" width="200" height="72" rx="8"/>
+  <text class="h" x="752" y="304">WLED on ESP32</text>
+  <text class="s" x="752" y="322">Gledopto controller, Wi-Fi</text>
+  <text class="s" x="752" y="338">300-LED WS281x strip</text>
+
+  <rect class="net" x="740" y="400" width="200" height="62" rx="8"/>
+  <text class="h" x="752" y="424">Phone / laptop</text>
+  <text class="s" x="752" y="442">dashboard: modes, bearings,</text>
+  <text class="s" x="752" y="456">room plan, position</text>
+
+  <!-- arrows -->
+  <path class="ln" d="M190,101 H250"/>
+  <path class="ln" d="M190,191 H220 V110 H250"/>
+  <path class="ln" d="M325,128 V150"/>
+  <path class="ln" d="M325,206 V226"/>
+  <path class="ln" d="M325,282 V302"/>
+  <path class="ln" d="M400,178 H430"/>
+  <path class="ln" d="M400,330 H415 V190 H430"/>
+  <path class="ln" d="M490,206 V226"/>
+  <path class="ln" d="M490,282 V302"/>
+  <path class="ln" d="M632,128 V150"/>
+  <path class="ln" d="M580,178 H550"/>
+  <path class="lnd" d="M190,120 H205 V26 H632 V82"/>
+  <path class="ln" d="M550,325 H740"/>
+  <text class="s" x="560" y="316">DDP over UDP</text>
+  <text class="s" x="560" y="343">1 packet / frame</text>
+  <path class="ln" d="M190,431 H250"/>
+  <path class="ln" d="M740,431 H700 V478 H350 V462"/>
+  <text class="s" x="560" y="492">HTTP over Wi-Fi LAN</text>
+  <path class="lnd" d="M450,431 H480"/>
+
+  <text class="s" x="20" y="545">Solid: live data path. Dashed: setup-time calibration (camera → marker survey → LED map) and HAL trigger.</text>
+</svg>
