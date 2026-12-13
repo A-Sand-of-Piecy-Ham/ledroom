@@ -268,9 +268,61 @@ class Pose:
     reproj_px: float  # mean reprojection error over all corners used
     marker_ids: tuple[int, ...]
 
-    def mic_array(self) -> tuple[tuple[float, float], float]:
-        """(position, facing_deg) to put in room.toml: the optical axis is broadside."""
-        return (round(self.position[0], 3), round(self.position[1], 3)), round(self.yaw_deg, 1)
+    def mic_array(self, offset: ArrayOffset | None = None) -> tuple[tuple[float, float], float]:
+        """(position, facing_deg) to put in room.toml: the optical axis is broadside.
+
+        With ``offset`` the array centre is the camera centre plus the offset (given in camera
+        axes) rotated into the room, and the facing gets the offset's yaw added.
+        """
+        if offset is None:
+            return (round(self.position[0], 3), round(self.position[1], 3)), round(self.yaw_deg, 1)
+        R = camera_rotation(self.yaw_deg, self.pitch_deg)
+        pos = np.asarray(self.position) + R.T @ np.array([offset.x, offset.y, offset.z])
+        return (round(float(pos[0]), 3), round(float(pos[1]), 3)), round(
+            self.yaw_deg + offset.yaw_deg, 1
+        )
+
+
+@dataclass(frozen=True)
+class ArrayOffset:
+    """Mic-array centre in camera axes (x right, y down, z forward; metres) and its yaw."""
+
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    yaw_deg: float = 0.0  # array broadside direction minus the optical axis, CCW
+    verified: bool = False  # measured on this rig, not a catalogue guess
+    note: str = ""
+
+
+# Starting values by camera name (config/cameras/<name>.json); unverified until measured.
+DEFAULT_ARRAY_OFFSETS = {
+    "kinect": ArrayOffset(
+        0.0,
+        0.03,
+        0.0,
+        note="unverified: the Kinect v1's microphone bar sits under the lens; 3 cm is a guess",
+    ),
+    "eye": ArrayOffset(note="unverified: measure with the ruler (array centre to lens centre)"),
+}
+
+
+def load_array_offset(config_dir: Path | str, name: str) -> ArrayOffset:
+    """``<config>/cameras/<name>_array_offset.toml`` (keys x, y, z, yaw_deg, note), else the
+    default for the camera name, else zero. A file counts as verified."""
+    path = Path(config_dir) / "cameras" / f"{name}_array_offset.toml"
+    if path.exists():
+        with open(path, "rb") as f:
+            d = tomllib.load(f)
+        return ArrayOffset(
+            float(d.get("x", 0.0)),
+            float(d.get("y", 0.0)),
+            float(d.get("z", 0.0)),
+            float(d.get("yaw_deg", 0.0)),
+            True,
+            str(d.get("note", "")),
+        )
+    return DEFAULT_ARRAY_OFFSETS.get(name, ArrayOffset(note="no offset configured"))
 
 
 def camera_rotation(yaw_deg: float, pitch_deg: float = 0.0) -> np.ndarray:

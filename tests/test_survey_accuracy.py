@@ -568,3 +568,23 @@ def test_soft_sigma_overrides_parse(tmp_path):
     path.write_text("soft_sigma_m = 0.01\n" + text)
     spec = survey.load_survey(path)
     assert spec.soft_sigma_m == 0.01 and spec.markers[3].sigma_m == 0.002
+
+
+# --- H. camera to array offset --------------------------------------------------------------
+
+
+def test_array_offset_rotates_into_the_room_and_loads_from_file(tmp_path):
+    pose = camcal.Pose((1.0, 2.0, 1.5), 90.0, 0.0, 0.1, (1,))
+    assert pose.mic_array() == ((1.0, 2.0), 90.0)  # unchanged without an offset
+    # camera looks along +y; its right is +x, so 0.1 m right moves the array to x 1.1
+    pos, facing = pose.mic_array(camcal.ArrayOffset(x=0.1, z=0.2, yaw_deg=5.0))
+    assert pos == pytest.approx((1.1, 2.2)) and facing == 95.0
+    # 3 cm down in a level camera changes z only, not the floor-plane position
+    assert pose.mic_array(camcal.ArrayOffset(y=0.03))[0] == (1.0, 2.0)
+    assert not camcal.load_array_offset(tmp_path, "kinect").verified
+    assert camcal.load_array_offset(tmp_path, "kinect").y == 0.03
+    assert camcal.load_array_offset(tmp_path, "eye") == camcal.DEFAULT_ARRAY_OFFSETS["eye"]
+    (tmp_path / "cameras").mkdir()
+    (tmp_path / "cameras" / "eye_array_offset.toml").write_text("x = 0.05\nyaw_deg = -2.0\n")
+    got = camcal.load_array_offset(tmp_path, "eye")
+    assert got.x == 0.05 and got.yaw_deg == -2.0 and got.verified

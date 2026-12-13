@@ -590,7 +590,7 @@ class PoseMode(Mode):
             self.state = {"pose": None, "error": str(e), "seen": sorted(det)}
             return [f"pose: none ({e})"]
         p = self.pose
-        pos, facing = p.mic_array()
+        pos, facing = p.mic_array(camcal.load_array_offset(self.args.config, self.name))
         self.state = {
             "position": p.position, "yaw_deg": p.yaw_deg, "pitch_deg": p.pitch_deg,
             "reproj_px": p.reproj_px, "ids": list(p.marker_ids),
@@ -610,10 +610,13 @@ class PoseMode(Mode):
         if p is None:
             print("no pose found; nothing written")
             return
-        pos, facing = p.mic_array()
+        off = camcal.load_array_offset(self.args.config, self.name)
+        pos, facing = p.mic_array(off)
         print(
             f'\nconfig/room.toml, [[array]] name = "{self.args.array or self.name}":\n'
             f"position = {list(pos)}\nfacing_deg = {facing}\n"
+            f"(array offset in camera axes x {off.x:+.3f} y {off.y:+.3f} z {off.z:+.3f} m, "
+            f"yaw {off.yaw_deg:+.1f}: {off.note or 'measured'})\n"
             f"(camera z {p.position[2]:.2f} m, pitch {p.pitch_deg:.1f}, "
             f"reproj {p.reproj_px:.2f} px)"
         )
