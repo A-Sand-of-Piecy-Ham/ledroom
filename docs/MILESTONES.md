@@ -164,3 +164,10 @@ The owner installs `libfreenect-dev` and the `voice` extra on the Pi, plays Pong
   - `"external"`: in `MODES`; `render` returns zeros; `App.step` does not call `sender.send` while in it, so another program can drive the strip without flicker.
   - CLI: `ledroom calibrate --walls 8,1 --camera eye [--markers config/markers.survey.toml] [--z-range lo,hi] [--pitch m]` runs `run_wall_calibration`; without `--walls`, `calibrate` behaves as before. `--camera` names the intrinsics file and defaults the device (`eye` -> `/dev/video9`).
 - **If-then:** if a test's expected value looks wrong, log a `dispute` and stop on it; do not edit the test. If the PS3 Eye's manual exposure (set in `capture_track`) makes the markers invisible, that is why the pose is taken first with the camera's own exposure: keep that order.
+
+## M18: Gray-code views
+
+- **For:** the owner can calibrate the LED strip's position by holding the PS3 Eye in several spots, so LEDs outside one camera view still get located (M17 needs the whole strip in one fixed view and lights LEDs one by one, about 40 s).
+- **Files:** `ledroom/graycode.py` (patterns, per-pixel decode, pose shift), `ledroom/stripfit.py` (`fit_strip_views`, `view_rms`; `fit_strip` is a one-view call), `ledroom/calib.py` (`capture_graycode`, `run_view_calibration`), `ledroom/cli.py` (`calibrate --walls A,B --views`).
+- **Tests:** `tests/test_m18_graycode.py`; the M17 suite runs too.
+- **Notes:** LED i shows code gray(i+1), every LED at once; per bit a pattern and its inverse, plus a dark frame before and after. Decode is per pixel (neighbors 3 px apart merge as blobs). A view is rejected when the dark frames differ or the ArUco pose before and after differs by over 1 cm or 0.5 deg. Unverified on hardware: the dark-shift threshold (2.0), `min_contrast` 15, whether the Eye's auto exposure comes back with `auto_exposure=3` so the second pose sees the markers, and the capture time.

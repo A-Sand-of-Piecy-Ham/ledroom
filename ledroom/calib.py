@@ -434,3 +434,251 @@ def run_wall_calibration(
     cv2.imwrite(png, img)
     print(f"wrote {out} and {png}")
     return 0
+
+
+_AUTO_CONTROLS = ("auto_exposure=3", "gain_automatic=1", "white_balance_automatic=1")
+_DARK_SHIFT = 2.0  # mean |dark before - dark after| (gray levels) above which the camera moved
+_POSE_MAX_M, _POSE_MAX_DEG = 0.01, 0.5  # pose drift over one capture that rejects a view
+
+
+def _send_limited(sender, cfg, rgb: np.ndarray) -> None:
+    from . import leds
+
+    sender.send(
+        leds.limit_current(
+            rgb, cfg.leds.max_current_a, cfg.leds.ma_per_channel, cfg.leds.idle_ma_per_led
+        )
+    )
+
+
+def capture_graycode(
+    cfg, device: str = EYE_DEVICE, level: int = 80, settle_s: float = 0.12
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One Gray-code view (M18): (uv (count, 2) NaN for unseen, dark frame before, dark after).
+
+    Hardware. Manual exposure as capture_track; a dark frame, then for each bit a pattern
+    and its inverse (every LED lit at once, through limit_current), then a dark frame.
+    Raises RuntimeError (message ready to print) when the camera cannot be set up or
+    opened. Leaves the strip dark and the camera released.
+    """
+    import cv2
+
+    from . import graycode
+    from .ddp import DdpSender
+    from .netfind import led_host
+
+    n = cfg.leds.count
+    dark = np.zeros((n, 3), np.uint8)
+    sender = DdpSender(led_host(cfg), cfg.leds.port)
+    cap = None
+    try:
+        try:
+            for ctl in _CAMERA_CONTROLS:
+                subprocess.run(
+                    ["v4l2-ctl", "-d", device, "-c", ctl], check=True, capture_output=True
+                )
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise RuntimeError(f"cannot set camera controls with v4l2-ctl: {e}") from e
+        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            raise RuntimeError(f"cannot open camera {device}")
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        def grab():
+            for _ in range(_FLUSH_GRABS):
+                if not cap.grab():
+                    raise RuntimeError("camera returned no frame")
+            ok, frame = cap.retrieve()
+            if not ok:
+                raise RuntimeError("camera returned no frame")
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+
+        def show(mask):
+            rgb = np.zeros((n, 3), np.uint8)
+            rgb[mask] = level
+            _send_limited(sender, cfg, rgb)
+            time.sleep(settle_s)
+            return grab()
+
+        sender.send(dark)
+        time.sleep(0.5)
+        grab()
+        dark_before = np.median(np.stack([grab() for _ in range(3)]), axis=0).astype(np.uint8)
+        pats, invs = [], []
+        for mask in graycode.gray_masks(n):
+            pats.append(show(mask))
+            invs.append(show(~mask))
+        sender.send(dark)
+        time.sleep(0.3)
+        dark_after = np.median(np.stack([grab() for _ in range(3)]), axis=0).astype(np.uint8)
+        return graycode.decode_gray(pats, invs, n), dark_before, dark_after
+    finally:
+        try:
+            sender.send(dark)
+        finally:
+            sender.close()
+            if cap is not None:
+                cap.release()
+
+
+def _restore_auto(device: str) -> None:
+    """Best effort: automatic exposure, gain and white balance again, so markers show."""
+    for ctl in _AUTO_CONTROLS:
+        try:
+            subprocess.run(["v4l2-ctl", "-d", device, "-c", ctl], capture_output=True)
+        except OSError:
+            return
+    time.sleep(1.0)
+
+
+def run_view_calibration(
+    cfg,
+    device: str,
+    camera: str,
+    markers_path,
+    walls: tuple[int, int],
+    out: str,
+    z_range: tuple[float, float] | None = None,
+    pitch: float | None = None,
+    level: int = 80,
+) -> int:
+    """`ledroom calibrate --walls A,B --views`: fit the strip from several camera spots (M18).
+
+    Hardware, interactive; never called by tests. Per view: Enter captures a Gray-code view
+    (pose before, `capture_graycode`, pose after); a view is rejected when the dark frames
+    differ or the pose moved over 1 cm or 0.5 deg. After each capture the strip shows
+    coverage (seen LEDs dim green, unseen dim red). `q` fits all accepted views together
+    and writes what run_wall_calibration writes (same 5 px rms gate). Returns 1 without
+    writing when there is no view or the fit fails.
+    """
+    import cv2
+
+    from . import camcal, graycode, stripfit
+    from .ddp import DdpSender
+    from .netfind import led_host
+
+    n = cfg.leds.count
+    size_m, markers = camcal.load_markers(markers_path)
+    if any(w not in markers for w in walls):
+        print(f"markers {walls} are not both in {markers_path}")
+        return 1
+    try:
+        wall_a, wall_b = (stripfit.wall_from_marker(markers[w]) for w in walls)
+    except ValueError as e:
+        print(e)
+        return 1
+    intr = camcal.load_intrinsics(camcal.CONFIG_DIR / "cameras" / f"{camera}.json")
+    if z_range is None:
+        z_range = tuple(sorted(markers[w].center[2] for w in walls))
+
+    base = "http://localhost:8437/api"
+    status = _api(f"{base}/status")
+    previous = None if status is None else status.get("mode")
+    if status is not None:
+        _api(f"{base}/mode", {"mode": "external"})
+    sender = DdpSender(led_host(cfg), cfg.leds.port)
+    views: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    frames: list[np.ndarray] = []
+    union = np.zeros(n, bool)
+    dim = max(1, level // 4)
+
+    def coverage() -> None:
+        rgb = np.zeros((n, 3), np.uint8)
+        rgb[union] = (0, dim, 0)
+        rgb[~union] = (dim, 0, 0)
+        _send_limited(sender, cfg, rgb)
+
+    try:
+        coverage()
+        while True:
+            try:
+                cmd = input("aim the camera, hold still, Enter to capture, q to fit: ")
+            except EOFError:
+                cmd = "q"
+            if cmd.strip().lower() == "q":
+                break
+            pose_a = _grab_pose(device, intr, markers, size_m)
+            if pose_a is None:
+                print("no pose: the camera did not see a known room marker; view skipped")
+                continue
+            try:
+                uv, d0, d1 = capture_graycode(cfg, device, level, 0.12)
+            except RuntimeError as e:
+                print(e)
+                continue
+            _restore_auto(device)
+            pose_b = _grab_pose(device, intr, markers, size_m)
+            shift = float(np.mean(np.abs(d0.astype(float) - d1.astype(float))))
+            if pose_b is None:
+                print("no pose after the capture; view rejected")
+                coverage()
+                continue
+            dm, dd = graycode.pose_shift(pose_a.rvec, pose_a.tvec, pose_b.rvec, pose_b.tvec)
+            if shift > _DARK_SHIFT or dm > _POSE_MAX_M or dd > _POSE_MAX_DEG:
+                print(
+                    f"camera moved (dark diff {shift:.1f}, pose {dm * 100:.1f} cm, {dd:.2f} deg); "
+                    "view rejected"
+                )
+                coverage()
+                continue
+            seen = ~np.isnan(uv).any(axis=1)
+            union |= seen
+            R = cv2.Rodrigues(np.array(pose_a.rvec))[0]
+            views.append((uv, R, np.array(pose_a.tvec)))
+            frames.append(d0)
+            print(
+                f"view {len(views)}: {int(seen.sum())} LEDs seen; union {int(union.sum())} of {n}"
+            )
+            coverage()
+    finally:
+        try:
+            sender.send(np.zeros((n, 3), np.uint8))
+        finally:
+            sender.close()
+            if previous is not None:
+                _api(f"{base}/mode", {"mode": previous})
+
+    if not views:
+        print("no views captured; nothing to fit")
+        return 1
+    try:
+        fit = stripfit.fit_strip_views(
+            views, intr.K, intr.dist, wall_a, wall_b, z_range, pitch=pitch
+        )
+    except ValueError as e:
+        print(f"fit failed: {e}")
+        return 1
+    m = fit.model
+    for k, r in enumerate(stripfit.view_rms(m, views, intr.K, intr.dist), 1):
+        print(f"view {k}: rms {r:.2f} px")
+    print(
+        f"first={m.first} z={m.z:.3f} i_corner={m.i_corner:.1f} pitch={m.pitch * 1000:.2f} mm "
+        f"length={m.pitch * (n - 1):.2f} m rms={fit.rms_px:.2f} px used={fit.n_used}/{fit.n_seen}"
+    )
+    path = [[round(v, 3) for v in p] for p in stripfit.strip_path(m, n)]
+    print(f"path = {path}")
+    if fit.rms_px > 5.0:
+        print("rms over 5 px: not writing the map")
+        return 1
+    pts = stripfit.strip_points(m, n)
+    uv_union = np.full((n, 2), np.nan)
+    for uv, _, _ in reversed(views):  # the first view that saw an LED gives its centroid
+        s = ~np.isnan(uv).any(axis=1)
+        uv_union[s] = uv[s]
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    save_map(out, pts[:, :2], uv_union)
+
+    uv0, R0, t0 = views[0]
+    img = cv2.cvtColor(frames[0], cv2.COLOR_GRAY2BGR) if frames[0].ndim == 2 else frames[0].copy()
+    for i in range(n):
+        if not np.isnan(uv0[i, 0]):
+            color = (0, 255, 0) if fit.inliers[i] else (0, 0, 255)
+            cv2.circle(img, (int(round(uv0[i, 0])), int(round(uv0[i, 1]))), 2, color, -1)
+    proj = stripfit.project(pts, R0, t0, intr.K, intr.dist)
+    for i in range(0, n, 10):
+        if not np.isnan(proj[i, 0]):
+            cv2.circle(img, (int(round(proj[i, 0])), int(round(proj[i, 1]))), 4, (255, 128, 0), 1)
+    png = str(Path(out).with_suffix(".png"))
+    cv2.imwrite(png, img)
+    print(f"wrote {out} and {png} (picture: view 1)")
+    return 0

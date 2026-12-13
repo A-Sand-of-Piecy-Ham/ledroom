@@ -191,11 +191,30 @@ def _rays(uv: np.ndarray, R: np.ndarray, K: np.ndarray, dist: np.ndarray | None)
     return rays @ np.asarray(R, float)  # R.T @ ray, row-wise
 
 
-def _errors(model: StripModel, count: int, uv, idx, R, t, K, dist) -> np.ndarray:
-    """Pixel error of each LED in idx (BIG for a point behind the camera)."""
-    pred = project(strip_points(model, count), R, t, K, dist)[idx]
-    e = np.linalg.norm(pred - uv[idx], axis=1)
-    return np.where(np.isnan(e), _BIG_PX, e)
+def view_rms(
+    model: StripModel,
+    views: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    K: np.ndarray,
+    dist: np.ndarray | None,
+) -> list[float]:
+    """RMS reprojection error (px) of ``model`` in each view, over that view's inliers.
+
+    Inliers per view follow fit_strip's rule (error <= max(5 px, 3 x median)); NaN
+    when a view has no seen LED. For the per-view report of a multi-view fit (M18).
+    """
+    out = []
+    for uv, R, t in views:
+        uv = np.asarray(uv, dtype=float)
+        idx = np.nonzero(~np.isnan(uv).any(axis=1))[0]
+        if len(idx) == 0:
+            out.append(float("nan"))
+            continue
+        pred = project(strip_points(model, len(uv)), R, t, K, dist)[idx]
+        e = np.linalg.norm(pred - uv[idx], axis=1)
+        e = np.where(np.isnan(e), _BIG_PX, e)
+        use = e <= max(5.0, 3.0 * float(np.median(e)))
+        out.append(float(np.sqrt(np.mean(e[use] ** 2))) if use.any() else float("inf"))
+    return out
 
 
 def fit_strip(
@@ -220,33 +239,80 @@ def fit_strip(
     Must not depend on a starting guess: the search covers the whole ranges.
     Raises ValueError when fewer than MIN_SEEN LEDs are seen.
     """
-    uv = np.asarray(uv, dtype=float)
-    count = len(uv)
-    seen = ~np.isnan(uv).any(axis=1)
-    idx = np.nonzero(seen)[0]
-    if len(idx) < MIN_SEEN:
-        raise ValueError(f"only {len(idx)} LEDs seen; need at least {MIN_SEEN}")
+    return fit_strip_views([(uv, R, t)], K, dist, wall_a, wall_b, z_range, pitch, pitch_range)
+
+
+def fit_strip_views(
+    views: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    K: np.ndarray,
+    dist: np.ndarray | None,
+    wall_a: Wall,
+    wall_b: Wall,
+    z_range: tuple[float, float],
+    pitch: float | None = None,
+    pitch_range: tuple[float, float] = (0.008, 0.040),
+) -> StripFit:
+    """fit_strip over several views of one strip (M18): views are (uv, R, t) triples.
+
+    Each view has its own camera pose (R, t) and its own (count, 2) centroids with
+    NaN for LEDs it did not see; K and dist are shared. The residuals of all views
+    are pooled, with fit_strip's search and outlier pass (the outlier rule works on
+    the pooled errors). Result: n_seen counts LEDs seen in any view, n_used LEDs
+    that are an inlier in any view, `inliers` is (count,) over those, rms_px is
+    over all inlier observations. Raises ValueError when no views are given, when
+    their counts differ, or when fewer than MIN_SEEN LEDs are seen in all views.
+    """
+    if not views:
+        raise ValueError("no views")
+    views = [
+        (np.asarray(u, float), np.asarray(R, float), np.asarray(t, float).reshape(3))
+        for u, R, t in views
+    ]
+    count = len(views[0][0])
+    if any(len(u) != count for u, _, _ in views):
+        raise ValueError("views disagree on the LED count")
+    idx_list = [np.nonzero(~np.isnan(u).any(axis=1))[0] for u, _, _ in views]
+    idx = np.concatenate(idx_list)  # LED index of each observation, all views
+    n_leds_seen = len(np.unique(idx))
+    if n_leds_seen < MIN_SEEN:
+        raise ValueError(f"only {n_leds_seen} LEDs seen; need at least {MIN_SEEN}")
+    uv_obs = np.concatenate([u[ix] for (u, _, _), ix in zip(views, idx_list, strict=True)])
     z_lo, z_hi = sorted(float(v) for v in z_range)
     ic_lo, ic_hi = -float(count), 2.0 * count
     p_lo, p_hi = pitch_range
     i_seen = idx.astype(float)
 
+    def predict(m: StripModel) -> np.ndarray:
+        pts = strip_points(m, count)
+        return np.concatenate(
+            [project(pts, R, t, K, dist)[ix] for (_, R, t), ix in zip(views, idx_list, strict=True)]
+        )
+
+    def errors(m: StripModel) -> np.ndarray:
+        """Pixel error of every observation (BIG for a point behind the camera)."""
+        e = np.linalg.norm(predict(m) - uv_obs, axis=1)
+        return np.where(np.isnan(e), _BIG_PX, e)
+
     # Each seen LED's ray meets both wall planes once, at a height and a distance q from
     # the corner line; neither depends on the model, so they are computed once.
-    cam = -np.asarray(R, float).T @ np.asarray(t, float).reshape(3)
-    rays = _rays(uv[idx], R, K, dist)
     c0 = corner(wall_a, wall_b, 0.0)
-    hits = {}
-    for key, w, o in (("a", wall_a, wall_b), ("b", wall_b, wall_a)):
-        n = np.asarray(w.inward, float)
-        den = rays @ n
-        with np.errstate(divide="ignore", invalid="ignore"):
-            tt = (n @ (np.asarray(w.point, float) - cam)) / den
-        ok = (np.abs(den) > 1e-9) & (tt > 0)
-        h = cam + tt[:, None] * rays
-        q = (h - c0) @ along(w, o)
-        ok &= q > -_BEHIND_WALL_M
-        hits[key] = (q, np.where(ok, h[:, 2], np.nan))
+    q_parts: dict[str, list] = {"a": [], "b": []}
+    h_parts: dict[str, list] = {"a": [], "b": []}
+    for (u, R, t), ix in zip(views, idx_list, strict=True):
+        cam = -R.T @ t
+        rays = _rays(u[ix], R, K, dist)
+        for key, w, o in (("a", wall_a, wall_b), ("b", wall_b, wall_a)):
+            n = np.asarray(w.inward, float)
+            den = rays @ n
+            with np.errstate(divide="ignore", invalid="ignore"):
+                tt = (n @ (np.asarray(w.point, float) - cam)) / den
+            ok = (np.abs(den) > 1e-9) & (tt > 0)
+            h = cam + tt[:, None] * rays
+            q = (h - c0) @ along(w, o)
+            ok &= q > -_BEHIND_WALL_M
+            q_parts[key].append(q)
+            h_parts[key].append(np.where(ok, h[:, 2], np.nan))
+    hits = {k: (np.concatenate(q_parts[k]), np.concatenate(h_parts[k])) for k in ("a", "b")}
 
     def start(first: str, z: float):
         """(i_corner, pitch) from a robust line fit of arc distance against LED index."""
@@ -284,11 +350,9 @@ def fit_strip(
         step = np.array([1e-4, 1e-3, 1e-6])
         lo = np.array([z_lo, ic_lo, p_lo])
         hi = np.array([z_hi, ic_hi, p_hi])
-        sub = idx[use]
 
         def resid(x):
-            pred = project(strip_points(make(first, x), count), R, t, K, dist)[sub]
-            r = (pred - uv[sub]).ravel()
+            r = (predict(make(first, x))[use] - uv_obs[use]).ravel()
             return np.where(np.isnan(r), _BIG_PX, r)
 
         th = np.array(th, float)
@@ -335,17 +399,17 @@ def fit_strip(
             if s0 is None:
                 continue
             th = np.array([z, s0[0], s0[1]])
-            e = _errors(make(first, th), count, uv, idx, R, t, K, dist)
+            e = errors(make(first, th))
             coarse.append((float(np.median(e)), th))
         coarse.sort(key=lambda c: c[0])
         for _, th in coarse[:_KEEP_PER_FIRST]:
-            e = _errors(make(first, th), count, uv, idx, R, t, K, dist)
+            e = errors(make(first, th))
             use = inliers_of(e)
             th = refine(first, th, use)
-            e = _errors(make(first, th), count, uv, idx, R, t, K, dist)
+            e = errors(make(first, th))
             use = inliers_of(e)  # the second pass, once
             th = refine(first, th, use)
-            e = _errors(make(first, th), count, uv, idx, R, t, K, dist)
+            e = errors(make(first, th))
             use = inliers_of(e)
             score = float(np.sum(np.minimum(e, _CAP_PX) ** 2))
             if best is None or score < best[0]:
@@ -356,4 +420,4 @@ def fit_strip(
     inl = np.zeros(count, bool)
     inl[idx[use]] = True
     rms = float(np.sqrt(np.mean(e[use] ** 2))) if use.any() else float("inf")
-    return StripFit(make(first, th), rms, int(len(idx)), int(use.sum()), inl)
+    return StripFit(make(first, th), rms, n_leds_seen, int(inl.sum()), inl)
