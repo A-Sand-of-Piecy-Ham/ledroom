@@ -13,3 +13,5 @@ __pycache__/
 models/
 /config/survey_frames.json
 /config/markers.survey.toml
+/config/survey_frames/
+/config/survey_report*.txt

@@ -78,3 +78,164 @@ def test_plane_fit_skips_markers_without_depth():
 def test_frame_keeps_depth_info_fields():
     f = survey.Frame("a", {}, None)
     assert f.depth_info is None and f.image is None and f.depth_png is None
+
+
+# --- 2. depth bias and residual bins --------------------------------------------------------
+
+
+def biased(frames, s, b):
+    """Make the readings d' = (d - b) / s, so that the solver must find s * d' + b = d."""
+    for f in frames:
+        if f.depth:
+            f.depth = {i: np.where(v > 0, (v - b) / s, 0.0) for i, v in f.depth.items()}
+    return frames
+
+
+def test_depth_bias_is_recovered_and_binned():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = biased(ts.make_frames(11, per_cam=14, depth=True), 1.03, 0.02)
+    res = survey.solve_survey(spec, ts.CAMS, frames, depth_bias=True)
+    assert res.depth_scale_sigma is not None and 0 < res.depth_scale_sigma < 0.06
+    assert abs(res.depth_scale - 1.03) < 4 * res.depth_scale_sigma, res.depth_scale
+    assert abs(res.depth_offset_m - 0.02) < 4 * res.depth_offset_sigma, res.depth_offset_m
+    plain = survey.solve_survey(spec, ts.CAMS, frames, depth_bias=False)
+    assert plain.depth_scale == 1.0 and plain.depth_scale_sigma is None
+    assert res.depth_rms_m < plain.depth_rms_m
+    n_depth = sum(int((v > 0).sum()) for f in frames if f.depth for v in f.depth.values())
+    assert sum(b.count for b in res.depth_bins) <= n_depth
+    assert [b.lo_m for b in res.depth_bins] == [0.0, 1.5, 2.5, 3.5]
+    mid = res.depth_bins[1]
+    assert mid.count > 20 and 0.4 * mid.assumed_mm < mid.rms_mm < 1.6 * mid.assumed_mm
+    a, b = res.depth_sigma_fit
+    assert 0.5 * survey.depth_sigma(2.0) < a + b * 4.0 < 1.6 * survey.depth_sigma(2.0)
+    text = "\n".join(survey.format_report(res))
+    assert (
+        "depth bias" in text
+        and "depth residuals by distance" in text
+        and "fitted depth sigma" in text
+    )
+
+
+def test_no_depth_means_no_bias_unknowns():
+    spec = survey.load_survey(ts.EXAMPLE)
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(2))
+    assert res.depth_scale_sigma is None and res.depth_bins[0].count == 0
+    assert res.depth_sigma_fit is None
+
+
+# --- 3. held-out checks, ruler, cross-validation -------------------------------------------
+
+
+def spec_with(tmp_path, extra="", check=False):
+    text = ts.EXAMPLE.read_text()
+    if check:
+        text = text.replace("z = 2.02", 'z = 2.02\ncheck = ["z"]')
+    path = tmp_path / "survey.toml"
+    path.write_text(text + extra)
+    return survey.load_survey(path)
+
+
+def test_check_coordinate_is_left_free_and_reported(tmp_path):
+    spec = spec_with(tmp_path, check=True)
+    assert spec.markers[0].coords[2].check and spec.markers[0].coords[2].free
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1))
+    (row,) = res.checks
+    assert (row.marker, row.axis, row.given) == (0, "z", 2.02)
+    assert res.markers[0].center[2] != 2.02  # solved, not fixed
+    assert abs(row.diff) < 0.04 and 0 < row.sigma < 0.1
+    assert "check id 0 z" in "\n".join(survey.format_report(res))
+    with pytest.raises(ValueError):  # nothing to compare a free coordinate with
+        bad = tmp_path / "bad.toml"
+        bad.write_text('[[marker]]\nid = 1\nkind = "floor"\ncheck = ["z"]\n')
+        survey.load_survey(bad)
+
+
+def corner_pt(i, pt):
+    c = camcal.marker_corners_world(ts.TRUTH[i], ts.SIZE)
+    return np.array(ts.TRUTH[i].center) if pt == "c" else c[pt]
+
+
+def test_ruler_predicts_a_measured_span(tmp_path):
+    truth = float(np.linalg.norm(corner_pt(5, 1) - corner_pt(1, "c")))
+    extra = (
+        f'\n[[ruler]]\nname = "5 to 1"\na = 5\na_pt = 1\nb = 1\nb_pt = "c"\nlength_m = {truth}\n'
+        f"[[ruler]]\na = 3\nlength_m = {ts.SIZE}\n"
+    )
+    spec = spec_with(tmp_path, extra)
+    assert spec.rulers[1].a_pt == 0 and spec.rulers[1].b == 3 and spec.rulers[1].b_pt == 1
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1))
+    span, side = res.rulers
+    assert abs(span.diff) < 0.02 and 0 < span.sigma_m < 0.1, (span, truth)
+    assert abs(span.sigmas) < 4
+    assert side.predicted_m == pytest.approx(ts.SIZE) and "size_m" in side.note
+    assert "ruler 5 to 1" in "\n".join(survey.format_report(res))
+
+
+def test_cross_validation_predicts_held_out_frames():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = ts.make_frames(3, per_cam=10, depth=True)
+    cv = survey.cross_validate(spec, ts.CAMS, frames, 4, seed=1)
+    assert cv.failed_folds == [] and cv.heldout_corners > 100
+    assert cv.heldout_rms_px < 1.2, cv
+    assert cv.heldout_depth_rms_m is not None and cv.heldout_depth_rms_m < 0.06
+    assert cv.spread_m and max(cv.spread_m.values()) < 0.06
+    assert all(cv.jackknife_m[i] >= cv.spread_m[i] for i in cv.spread_m)
+    assert "cross-validation, 4 folds" in "\n".join(survey.format_cv(cv))
+    with pytest.raises(ValueError):
+        survey.cross_validate(spec, ts.CAMS, frames, 1)
+
+
+# --- 4. archive and offline re-solve --------------------------------------------------------
+
+
+def test_resolve_redetects_archived_images(tmp_path, monkeypatch):
+    import test_camcal
+
+    monkeypatch.setattr(test_camcal, "SIZE", ts.SIZE)
+    kk = np.array([[600.0, 0, 320], [0, 600, 240], [0, 0, 1]])
+    (tmp_path / "cameras").mkdir()
+    camcal.save_intrinsics(
+        tmp_path / "cameras" / "a.json", "a", camcal.Intrinsics(kk, np.zeros(5), 0.1, (640, 480))
+    )
+    (tmp_path / "survey_frames" / "a").mkdir(parents=True)
+    rows = []
+    views = [
+        ((2.0, 1.2, 1.3), 90.0, 5.0),
+        ((2.5, 2.0, 1.2), -90.0, 5.0),
+        ((1.5, 1.8, 1.3), 180.0, 0.0),
+        ((2.2, 1.2, 1.4), 40.0, -35.0),
+    ]
+    for n, (pos, yaw, pitch) in enumerate(views):
+        img = test_camcal.render(list(ts.TRUTH.values()), pos, yaw, pitch)
+        rel = f"survey_frames/a/{n:04d}.jpg"
+        cv2.imwrite(str(tmp_path / rel), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        rows.append({"camera": "a", "corners": {}, "depth": None, "image": rel, "depth_png": None})
+    rows.append({"camera": "a", "corners": {"0": [[0, 0]] * 4, "5": [[9, 9]] * 4}, "depth": None})
+    (tmp_path / "survey_frames.json").write_text(json.dumps(rows))
+    lines, res = survey.resolve(tmp_path, survey_path=ts.EXAMPLE, cv_folds=2)
+    text = "\n".join(lines)
+    assert res is not None and "re-detected from images" in text and "cross-validation" in text
+    assert res.rms_all_px < 2.5, text
+    out = tmp_path / "report.txt"
+    code = survey.main(
+        ["resolve", "--config", str(tmp_path), "--survey", str(ts.EXAMPLE), "--out", str(out)]
+    )
+    assert code == 0 and "re-detected from images" in out.read_text()
+
+
+# --- 6. repeatability -----------------------------------------------------------------------
+
+
+def test_compare_markers_reports_differences():
+    a = {
+        1: camcal.Marker(1, (1.0, 1.0, 1.0), "wall", 90.0),
+        2: camcal.Marker(2, (0, 0, 0), "wall", 0),
+    }
+    b = {
+        1: camcal.Marker(1, (1.03, 1.0, 1.04), "wall", 90.0),
+        3: camcal.Marker(3, (0, 0, 0), "wall", 0),
+    }
+    diffs, only_a, only_b = survey.compare_markers(a, b)
+    assert only_a == [2] and only_b == [3]
+    assert np.linalg.norm(diffs[1]) == pytest.approx(0.05)
+    assert "rms 5.0 cm" in "\n".join(survey.format_comparison(diffs, only_a, only_b))
