@@ -1848,6 +1848,281 @@ def markers_toml(result: SurveyResult, size_m: float) -> str:
 # --- offline re-solve from the keyframe archive ---------------------------------------
 
 
+# --- spec check: does the data agree with what the owner stated? ------------------------
+
+SPEC_SIGMA = 3.0  # a given coordinate conflicts when the free fit differs by this many sigma ...
+SPEC_MIN_M = 0.03  # ... and by this many metres (a few mm off is soft-constraint territory)
+SPEC_NORMAL_DEG = 15.0  # a marker's observed face normal this far from the stated one conflicts
+SPEC_YAW_TRIALS = 4  # at most this many walls get the four-yaw refit
+SPEC_YAW_GAIN = 0.75  # a yaw fits better when the rms over all corners falls below this share ...
+SPEC_YAW_MIN_PX = 0.3  # ... and by at least this many pixels
+SPEC_DROP_FRAC = 0.5  # more than this share of a marker's observations gated out as outliers
+SPEC_SHARED_MIN_M = 1.0  # MAX_X, MAX_Y or H under this cannot be a room
+SPEC_HINT = "fix config/survey.toml or re-check the marker (id, size, position)"
+
+
+@dataclass(frozen=True)
+class SpecConflict:
+    """One thing the owner gave that the data contradict (see ``check_spec``)."""
+
+    marker: int | None  # None for a shared value
+    topic: str  # coordinate, yaw, normal, geometry, unseen or outliers
+    given: str  # what survey.toml says
+    data: str  # what the data say
+    sigmas: float | None = None  # size of the difference in sigma, where there is one
+    diff_m: float | None = None
+    diff_deg: float | None = None
+
+    def line(self) -> str:
+        who = "shared" if self.marker is None else f"id {self.marker:2d}"
+        diff = ""
+        if self.diff_m is not None:
+            diff += f"; off by {self.diff_m * 100:+.1f} cm"
+        if self.diff_deg is not None:
+            diff += f"; off by {self.diff_deg:.0f} deg"
+        if self.sigmas is not None:
+            diff += f" = {self.sigmas:.1f} sigma"
+        return f"  {who} {self.topic}: given {self.given}; data say {self.data}{diff}"
+
+
+def format_spec_check(conflicts: list[SpecConflict]) -> list[str]:
+    """Report lines: a prominent SPEC CONFLICTS block, or one line saying there are none."""
+    if not conflicts:
+        return ["spec check: no conflicts"]
+    return [
+        f"SPEC CONFLICTS ({len(conflicts)}): the data disagree with config/survey.toml",
+        *(c.line() for c in conflicts),
+        f"  -> {SPEC_HINT}",
+    ]
+
+
+def _observed_normals(spec, cameras, frames, result) -> dict[int, np.ndarray]:
+    """Per marker, the world face normal its observations imply (unit vector).
+
+    Each observation gives IPPE's two solutions; those facing away from the camera are ruled
+    out, then the pair is resolved toward the consensus of the other observations, not toward
+    the stated orientation, so a wrong yaw cannot pick the solution that confirms it. Camera
+    rotations are the starting guess's (consensus over the markers' IPPE solutions, which
+    outvotes one wrong marker), not the solved poses: a wrong stated yaw bends the solved
+    poses of every frame that sees it, and then the marker's own normal looks right again.
+    """
+    pix_u = [
+        {i: _undistort(cameras[fr.camera], c) for i, c in fr.corners.items() if i in spec.markers}
+        for fr in frames
+    ]
+    Rcw = _initial_guess(spec, cameras, frames, pix_u)[0]
+    obs: dict[int, list[list[np.ndarray]]] = {}
+    for f, fr in enumerate(frames):
+        if f not in Rcw:
+            continue
+        for i, pix in pix_u[f].items():
+            if i not in result.markers:
+                continue
+            sols = _ippe(pix, cameras[fr.camera].K, spec.side(i))
+            facing = [s for s in sols if s[0][:, 2] @ s[1] < 0]  # normal toward the camera
+            obs.setdefault(i, []).append([Rcw[f].T @ s[0][:, 2] for s in facing or sols])
+    out = {}
+    for i, lst in obs.items():
+        est = np.mean([o[0] for o in lst], axis=0)  # best-reprojecting solution first
+        for _ in range(3):
+            est = est / max(np.linalg.norm(est), 1e-9)
+            est = np.mean([max(o, key=lambda n: float(n @ est)) for o in lst], axis=0)
+        out[i] = est / max(np.linalg.norm(est), 1e-9)
+    return out
+
+
+def _refit_order(spec, result) -> list[tuple[int, int]]:
+    """Given coordinates (marker, axis) ordered by how suspect they are, most first.
+
+    Score: the soft-constraint residual in sigmas where there is one, the marker's reprojection
+    rms over the median, and a point for the axis along the marker's plane normal.
+    """
+    rms = [v for v in result.rms_px.values() if v > 0]
+    med = max(float(np.median(rms)) if rms else 1.0, 0.1)
+    soft = {(c.marker, c.axis): abs(c.residual_m) / c.sigma_m for c in result.constraints}
+    scored = []
+    for i in result.markers:
+        ms = spec.markers[i]
+        n = _base_axes(ms)[2]
+        plane = 2 if ms.kind != "wall" else int(np.argmax(np.abs(n[:2])))
+        for a, c in enumerate(ms.coords):
+            if c.free:
+                continue
+            score = soft.get((i, "xyz"[a]), 0.0) + result.rms_px[i] / med + (a == plane)
+            scored.append((score, i, a))
+    return [(i, a) for _, i, a in sorted(scored, reverse=True)]
+
+
+def check_spec(
+    spec: SurveySpec,
+    cameras: dict[str, Camera],
+    frames: list[Frame],
+    result: SurveyResult,
+    *,
+    refits: int = 4,
+    include_unseen: bool = True,
+    **solve_kw,
+) -> list[SpecConflict]:
+    """List where the data contradict what the owner gave in ``spec``, for the solve ``result``.
+
+    ``frames`` and ``cameras`` are those that were solved; ``solve_kw`` is what ``_solve_once``
+    took (``soft``, ``depth_bias``, ``use_depth``, ``register``, ``refine_intrinsics``). Checks:
+
+    * a given or shared coordinate whose free-fit value differs by over ``SPEC_SIGMA`` sigma
+      and ``SPEC_MIN_M``: the ``refits`` most suspect coordinates (``_refit_order``) are each
+      released in turn and the survey solved again, so this costs ``refits`` solves; 0 skips it;
+    * a floor/ceiling marker whose observed face normal is over ``SPEC_NORMAL_DEG`` off
+      vertical; a wall whose observed normal is that far from its stated yaw and for which one
+      of the four right-angle yaws solves clearly better (``SPEC_YAW_GAIN``, at most
+      ``SPEC_YAW_TRIALS`` walls, 4 solves each wall at most);
+    * geometry: a shared MAX_X, MAX_Y or H under ``SPEC_SHARED_MIN_M``, a marker far outside
+      the floor-to-ceiling range or on the wrong side of the room for its kind, two markers
+      closer than their size;
+    * a marker never seen (only with ``include_unseen``; early in a live survey most are), and
+      one with more than ``SPEC_DROP_FRAC`` of its observations gated out as outliers.
+    """
+    out: list[SpecConflict] = []
+
+    def coord_conflict(row: CheckRow, refit: bool) -> None:
+        d, sg = row.diff, max(row.sigma, 1e-9)
+        if abs(d) > SPEC_SIGMA * sg and abs(d) > SPEC_MIN_M:
+            how = "free fit" if refit else "solved"
+            out.append(
+                SpecConflict(
+                    row.marker,
+                    "coordinate",
+                    f"{row.axis} = {row.given:.3f} m",
+                    f"{how} {row.axis} = {row.solved:.3f} m (+-{sg * 100:.1f} cm)",
+                    abs(d) / sg,
+                    d,
+                )
+            )
+
+    for row in result.checks:  # coordinates the owner marked ``check`` are already free
+        coord_conflict(row, False)
+    done = 0
+    for i, a in _refit_order(spec, result):
+        if done >= refits:
+            break
+        ms = spec.markers[i]
+        c = ms.coords[a]
+        coords = list(ms.coords)
+        coords[a] = Coord(c.value, c.shared, free=True, check=True)
+        freed = replace(spec, markers={**spec.markers, i: replace(ms, coords=tuple(coords))})
+        done += 1
+        try:
+            res2 = _solve_once(freed, cameras, frames, **solve_kw)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        for row in res2.checks:
+            if row.marker == i and row.axis == "xyz"[a]:
+                coord_conflict(row, True)
+    # orientation against the observed face normal
+    walls: list[tuple[float, int]] = []  # walls whose single-view normals disagree, to confirm
+    for i, n in _observed_normals(spec, cameras, frames, result).items():
+        ms = spec.markers[i]
+        want = _base_axes(ms)[2] if ms.kind == "wall" else np.array(_NORMALS[ms.kind])
+        ang = math.degrees(math.acos(min(1.0, max(-1.0, float(n @ want)))))
+        if ang <= SPEC_NORMAL_DEG:
+            continue
+        if ms.kind == "wall":
+            walls.append((ang, i))
+        else:
+            tilt = math.degrees(math.acos(min(1.0, abs(float(n[2])))))
+            out.append(
+                SpecConflict(
+                    i, "normal", f"{ms.kind} marker (normal vertical)",
+                    f"face normal is {tilt:.0f} deg off vertical"
+                    + ("" if n[2] * want[2] > 0 else ", facing the wrong way"), None, None, ang,
+                )
+            )  # fmt: skip
+    # A wall's normal from single views is ambiguous (IPPE's two solutions) for small, far
+    # markers, and a wrong yaw bends the neighbours' solution too, so a disagreement is only
+    # reported when solving again with the best of the four right-angle yaws lowers the rms.
+    if walls:
+        work = spec
+        try:
+            base = _solve_once(work, cameras, frames, **solve_kw).rms_all_px
+        except (ValueError, np.linalg.LinAlgError):
+            walls = []
+        for _, i in sorted(walls, reverse=True)[:SPEC_YAW_TRIALS]:  # most off first
+            ms = work.markers[i]
+            best = None
+            for yaw in (0.0, 90.0, 180.0, 270.0):
+                if abs((yaw - ms.yaw_deg + 180.0) % 360.0 - 180.0) < 1.0:
+                    continue
+                trial = replace(work, markers={**work.markers, i: replace(ms, yaw_deg=yaw)})
+                try:
+                    rms = _solve_once(trial, cameras, frames, **solve_kw).rms_all_px
+                except (ValueError, np.linalg.LinAlgError):
+                    continue
+                if best is None or rms < best[0]:
+                    best = (rms, yaw, trial)
+            if best and best[0] < SPEC_YAW_GAIN * base and base - best[0] > SPEC_YAW_MIN_PX:
+                diff = abs((best[1] - ms.yaw_deg + 180.0) % 360.0 - 180.0)
+                out.append(
+                    SpecConflict(
+                        i, "yaw", f"wall yaw {ms.yaw_deg:.0f} deg",
+                        f"yaw {best[1]:.0f} deg fits (rms {base:.2f} -> {best[0]:.2f} px)",
+                        None, None, diff,
+                    )
+                )  # fmt: skip
+                work, base = best[2], best[0]  # judge the next wall with this one corrected
+    # kind and geometry
+    for name in ("MAX_X", "MAX_Y", "H"):
+        v = result.shared.get(name)
+        if v is not None and v < SPEC_SHARED_MIN_M:
+            out.append(
+                SpecConflict(
+                    None,
+                    "geometry",
+                    f"{name} is the room's extent",
+                    f"{name} solves to {v:.2f} m" + (" (negative)" if v < 0 else " (under 1 m)"),
+                )
+            )
+    H = result.shared.get("H")
+    if H is None:
+        ceil = [m.center[2] for m in result.markers.values() if m.kind == "ceiling"]
+        H = float(np.median(ceil)) if ceil else None
+    for i, m in sorted(result.markers.items()):
+        z = m.center[2]
+        bad = None
+        if z < -0.1 or (H is not None and z > H + 0.1):
+            bad = f"z = {z:.2f} m is outside the room (floor 0, ceiling {H or float('nan'):.2f})"
+        elif m.kind == "floor" and z > 0.5:
+            bad = f"a floor marker at z = {z:.2f} m"
+        elif m.kind == "ceiling" and H is not None and z < H - 0.5:
+            bad = f"a ceiling marker at z = {z:.2f} m, ceiling at {H:.2f} m"
+        if bad:
+            out.append(SpecConflict(i, "geometry", f"kind {m.kind}", bad))
+    ids = sorted(result.markers)
+    for k, i in enumerate(ids):
+        for j in ids[k + 1 :]:
+            d = float(np.linalg.norm(np.array(result.markers[i].center) - result.markers[j].center))
+            if d < max(spec.side(i), spec.side(j)):
+                out.append(
+                    SpecConflict(
+                        i, "geometry", f"id {i} and id {j} are separate markers",
+                        f"centres {d * 100:.1f} cm apart, under the marker size", None, d,
+                    )
+                )  # fmt: skip
+    if include_unseen:
+        for i in result.unseen:
+            out.append(SpecConflict(i, "unseen", "marker is in the room", "never detected"))
+    for i, n_drop in sorted(result.dropped_obs.items()):
+        total = n_drop + result.n_keyframes.get(i, 0)
+        if n_drop / total > SPEC_DROP_FRAC:
+            out.append(
+                SpecConflict(
+                    i,
+                    "outliers",
+                    "id, size and position as in the file",
+                    f"{n_drop} of {total} observations gated out as outliers",
+                )
+            )
+    return out
+
+
 def resolve(
     config_dir: Path,
     *,
@@ -1944,7 +2219,19 @@ def resolve(
         refine_intrinsics=refine_intrinsics,
         register=register and use_depth,
     )
-    lines = notes + format_report(result)
+    conflicts = check_spec(
+        spec,
+        cams,
+        frames,
+        result,
+        refits=6,
+        use_depth=use_depth,
+        depth_bias=use_depth,
+        soft=True,
+        refine_intrinsics=refine_intrinsics,
+        register=register and use_depth,
+    )
+    lines = notes + format_spec_check(conflicts) + format_report(result)
     if cv_folds:
         cv = cross_validate(
             spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth, soft=True
