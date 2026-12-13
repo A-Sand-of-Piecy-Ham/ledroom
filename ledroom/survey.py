@@ -657,7 +657,10 @@ def format_report(result: SurveyResult) -> list[str]:
         + (f", depth rms {result.depth_rms_m * 100:.1f} cm" if result.depth_rms_m else "")
     ]
     for n, v in result.shared.items():
-        lines.append(f"  {n} = {v:.3f} m (+-{result.shared_sigma[n] * 100:.1f} cm)")
+        flag = "  UNDETERMINED" if result.shared_sigma[n] > 0.5 else ""
+        lines.append(
+            f"  {n} = {v:.3f} m (+-{min(result.shared_sigma[n], 99.0) * 100:.1f} cm){flag}"
+        )
     for i, m in sorted(result.markers.items()):
         s = result.sigma_m[i]
         lines.append(

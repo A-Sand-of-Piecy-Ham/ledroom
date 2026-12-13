@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Live camera tool: survey the room's markers, find a camera's pose, or track a source tag.
+
+  scripts/camera-live --camera kinect  --mode survey --write     # solve marker positions
+  scripts/camera-live --camera ps3eye  --mode pose   --write     # mic-array snippet for room.toml
+  scripts/camera-live --camera ps3eye  --mode track --log run.csv  # ground truth for the DOA
+
+Watch it in a browser at http://<host>:8438/ (MJPEG with marker outlines, ids and axes;
+/state.json has the numbers). --no-http turns the server off. --image FILE... or --video FILE
+replace the camera, for testing without hardware.
+
+survey: keeps a frame when it shows 2 or more room markers from a view unlike the kept ones,
+  re-solves every --every keyframes (ledroom/survey.py), prints the report, and with --write
+  puts config/markers.survey.toml beside the other configs (copy it to markers.toml once the
+  sigmas look right). Keyframes are saved to config/survey_frames.json, so a second run with the
+  other camera adds to the first: survey with the Kinect (depth) first, then the PS3 Eye.
+pose: solve_pose against config/markers.toml; prints the [[array]] position/facing_deg lines;
+  --write saves config/cameras/<name>_pose.json (the file scripts/camera-coverage reads).
+track: source tags (ids 20-25, side source_size_m from the survey file) in the room frame, using
+  the camera's pose (live from room markers when any is visible, else the saved pose; zero
+  camera roll assumed). --log appends t, tag, x, y, z and the service's bearing fields (from
+  http://localhost:8437/api/status, if reachable) to a CSV.
+
+Kinect depth needs libfreenect_sync (ledroom/_freenect.py), which needs the kernel's gspca_kinect
+driver unbound. Without it the Kinect runs RGB-only through V4L2 and the survey gets no depth.
+`--driver-help` prints the commands to switch; this script never runs them (they need sudo and
+stop motion-watch, which holds /dev/video8).
+"""
+
+import argparse
+import csv
+import json
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import camcal, survey  # noqa: E402
+
+PORT = 8438
+STATUS_URL = "http://localhost:8437/api/status"
+SOURCE_IDS = range(20, 26)  # tags on the sound sources, apart from the room markers
+DEVICES = {"kinect": "/dev/video8", "ps3eye": "/dev/video9"}
+NAMES = {"kinect": "kinect", "ps3eye": "eye"}  # config/cameras/<name>.json, room.toml array
+HFOV_GUESS = {"kinect": 57.0, "eye": 75.0}  # used only when no intrinsics file exists
+MIN_SHIFT_PX = 40.0  # keyframes of one camera must differ by this much (mean corner shift)
+
+DRIVER_HELP = """\
+Switching the Kinect camera between V4L2 (motion-watch) and libfreenect (depth). Run these
+yourself on the Pi; this script never does. The Kinect's microphones are a separate USB device
+and keep working.
+
+  to libfreenect (camera-live with depth):
+    sudo systemctl stop motion-watch
+    sudo modprobe -r gspca_kinect
+    sudo apt install libfreenect0.5t64 libfreenect-dev      # once
+  back to V4L2:
+    sudo modprobe gspca_kinect
+    sudo systemctl start motion-watch
+
+The PS3 Eye (/dev/video9) needs none of this; motion-watch does not use it.
+"""
+
+
+# --- sources -----------------------------------------------------------------------------
+
+
+def to_bgr(frame: np.ndarray) -> np.ndarray:
+    """BGR from whatever the camera handed over: raw Bayer (PS3 Eye GRBG) is demosaiced."""
+    import cv2
+
+    if frame.ndim == 3 and frame.shape[2] == 1:
+        frame = frame[:, :, 0]
+    if frame.ndim == 2:
+        if frame.dtype != np.uint8:
+            frame = (
+                (frame >> 8).astype(np.uint8)
+                if frame.dtype == np.uint16
+                else frame.astype(np.uint8)
+            )
+        return cv2.cvtColor(frame, cv2.COLOR_BayerGR2BGR)
+    return frame
+
+
+class Source:
+    """Yields (bgr, depth_mm or None); ``read`` returns None at the end of a finite source."""
+
+    finite = False
+    has_depth = False
+
+    def read(self):
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class ImageSource(Source):
+    finite = True
+
+    def __init__(self, paths: list[str]):
+        import cv2
+
+        self.imgs = []
+        for p in paths:
+            img = cv2.imread(p)
+            if img is None:
+                raise SystemExit(f"cannot read image {p}")
+            self.imgs.append(img)
+        self.i = 0
+
+    def read(self):
+        if self.i >= len(self.imgs):
+            return None
+        self.i += 1
+        return self.imgs[self.i - 1], None
+
+
+class VideoSource(Source):
+    finite = True
+
+    def __init__(self, path: str):
+        import cv2
+
+        self.cap = cv2.VideoCapture(path)
+        if not self.cap.isOpened():
+            raise SystemExit(f"cannot open video {path}")
+
+    def read(self):
+        ok, frame = self.cap.read()
+        return (to_bgr(frame), None) if ok else None
+
+    def close(self):
+        self.cap.release()
+
+
+class V4L2Source(Source):
+    def __init__(self, device: str):
+        import cv2
+
+        self.cap = camcal._open_capture(device)
+        self.cv2 = cv2
+
+    def read(self):
+        ok, frame = self.cap.read()
+        return (to_bgr(frame), None) if ok else (None, None)
+
+    def close(self):
+        self.cap.release()
+
+
+class KinectSource(Source):
+    has_depth = True
+
+    def __init__(self):
+        from ledroom import _freenect
+
+        self.k = _freenect.KinectSync()
+        self.k.read()  # fails here, not later, when the camera is not free
+
+    def read(self):
+        return self.k.read()
+
+    def close(self):
+        self.k.close()
+
+
+def open_source(args) -> Source:
+    if args.image:
+        return ImageSource(args.image)
+    if args.video:
+        return VideoSource(args.video)
+    if args.camera == "kinect":
+        try:
+            return KinectSource()
+        except OSError as e:
+            print(f"kinect depth unavailable: {e}\n-> falling back to V4L2 colour only, no depth.")
+            print(DRIVER_HELP)
+    return V4L2Source(DEVICES.get(args.camera, args.camera))
+
+
+# --- shared state and HTTP -----------------------------------------------------------------
+
+
+class Hub:
+    """Latest overlay JPEG and state dict, shared with the HTTP threads."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.jpeg = b""
+        self.seq = 0
+        self.state: dict = {}
+
+    def publish(self, jpeg: bytes, state: dict) -> None:
+        with self.cond:
+            self.jpeg, self.state, self.seq = jpeg, state, self.seq + 1
+            self.cond.notify_all()
+
+
+PAGE = """<!doctype html><title>camera-live</title><style>body{font:14px monospace;background:#111;
+color:#ddd;margin:8px}img{max-width:100%}pre{white-space:pre-wrap}</style>
+<img src="/stream.mjpg"><pre id=s></pre><script>
+async function t(){try{let r=await fetch('/state.json');document.getElementById('s').textContent=
+JSON.stringify(await r.json(),null,1)}catch(e){}setTimeout(t,1000)}t()</script>"""
+
+
+def make_handler(hub: Hub):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body: bytes, ctype: str):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/state.json":
+                self._send(json.dumps(hub.state, default=float).encode(), "application/json")
+            elif self.path == "/frame.jpg":
+                self._send(hub.jpeg, "image/jpeg")
+            elif self.path == "/stream.mjpg":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                seen = -1
+                try:
+                    while True:
+                        with hub.cond:
+                            hub.cond.wait_for(lambda s=seen: hub.seq != s, timeout=5)
+                            seen, jpg = hub.seq, hub.jpeg
+                        if jpg:
+                            self.wfile.write(
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode()
+                                + b"\r\n\r\n"
+                                + jpg
+                                + b"\r\n"
+                            )
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            elif self.path in ("/", "/index.html"):
+                self._send(PAGE.encode(), "text/html")
+            else:
+                self.send_error(404)
+
+    return Handler
+
+
+# --- geometry helpers ----------------------------------------------------------------------
+
+
+def approx_intrinsics(name: str, shape) -> camcal.Intrinsics:
+    h, w = shape[:2]
+    f = w / (2 * np.tan(np.radians(HFOV_GUESS.get(name, 60.0)) / 2))
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+    return camcal.Intrinsics(K, np.zeros(5), float("nan"), (w, h))
+
+
+def local_square(side: float) -> np.ndarray:
+    h = side / 2.0
+    return np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
+
+
+def tag_pose(corners: np.ndarray, side: float, K, dist):
+    """(rvec, tvec) of one square in the camera frame, or None."""
+    import cv2
+
+    ok, rvec, tvec = cv2.solvePnP(
+        local_square(side), np.asarray(corners, np.float64), K, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
+    )
+    return (rvec, tvec.reshape(3)) if ok else None
+
+
+def corner_depths(depth_mm: np.ndarray, corners: np.ndarray) -> np.ndarray:
+    """Depth in metres at each corner (median of the non-zero pixels in a 5x5 window), 0 = none."""
+    out = np.zeros(4)
+    h, w = depth_mm.shape
+    for k, (x, y) in enumerate(corners):
+        xi, yi = int(round(x)), int(round(y))
+        win = depth_mm[max(yi - 2, 0) : min(yi + 3, h), max(xi - 2, 0) : min(xi + 3, w)]
+        win = win[win > 0]
+        if win.size >= 5:
+            out[k] = float(np.median(win)) / 1000.0
+    return out
+
+
+def draw(img, det, sizes, K, dist, lines: list[str]):
+    import cv2
+
+    for i, c in det.items():
+        pts = np.asarray(c, np.int32).reshape(-1, 1, 2)
+        colour = (0, 200, 255) if i in SOURCE_IDS else (0, 255, 0)
+        cv2.polylines(img, [pts], True, colour, 2)
+        cv2.circle(img, tuple(int(v) for v in c[0]), 5, (0, 0, 255), -1)  # TL corner
+        cv2.putText(img, str(i), tuple(int(v) for v in c[0] + [4, -6]), 0, 0.7, colour, 2)
+        side = sizes.get(i)
+        if side:
+            p = tag_pose(c, side, K, dist)
+            if p is not None:
+                cv2.drawFrameAxes(img, K, dist, p[0], p[1].reshape(3, 1), side * 0.6, 2)
+    for n, text in enumerate(lines):
+        cv2.putText(img, text, (8, 22 + 22 * n), 0, 0.6, (255, 255, 255), 2)
+        cv2.putText(img, text, (8, 22 + 22 * n), 0, 0.6, (0, 0, 0), 1)
+
+
+# --- modes ---------------------------------------------------------------------------------
+
+
+class Mode:
+    note = ""
+
+    def __init__(self, args, cam: camcal.Intrinsics | None, name: str):
+        self.args, self.name, self.intr = args, name, cam
+        self.state: dict = {}
+
+    def step(self, img, det, depth) -> list[str]:
+        raise NotImplementedError
+
+    def sizes(self) -> dict[int, float]:
+        return {}
+
+    def finish(self) -> None:
+        pass
+
+
+class SurveyMode(Mode):
+    def __init__(self, args, cam, name):
+        super().__init__(args, cam, name)
+        path = Path(args.survey)
+        if not path.exists():
+            path = camcal.CONFIG_DIR / "survey.example.toml"
+            print(f"{args.survey} not found: using {path} (the owner's stated constraints)")
+        self.spec = survey.load_survey(path)
+        self.frames: list[survey.Frame] = []
+        self.cams: dict[str, survey.Camera] = {}
+        self.kfile = Path(args.keyframes)
+        self._load_keyframes()
+        self.cams[name] = survey.Camera(name, cam.K, cam.dist)
+        self.since = 0
+        self.report: list[str] = []
+        self.busy = threading.Lock()
+        self.last: survey.SurveyResult | None = None
+
+    def _load_keyframes(self):
+        if not self.kfile.exists():
+            return
+        for d in json.loads(self.kfile.read_text()):
+            if d["camera"] == self.name:
+                continue  # this run replaces its own camera's earlier frames
+            self.frames.append(
+                survey.Frame(
+                    d["camera"],
+                    {int(i): np.array(c) for i, c in d["corners"].items()},
+                    {int(i): np.array(v) for i, v in d["depth"].items()}
+                    if d.get("depth")
+                    else None,
+                )
+            )
+            if d["camera"] not in self.cams:
+                p = Path(self.args.config) / "cameras" / f"{d['camera']}.json"
+                try:
+                    intr = camcal.load_intrinsics(p)
+                except (OSError, KeyError, ValueError):
+                    sys.exit(f"keyframes from camera {d['camera']!r} need {p}")
+                self.cams[d["camera"]] = survey.Camera(d["camera"], intr.K, intr.dist)
+        print(f"loaded {len(self.frames)} keyframes of other cameras from {self.kfile}")
+
+    def _save_keyframes(self):
+        self.kfile.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {
+                "camera": f.camera,
+                "corners": {str(i): c.tolist() for i, c in f.corners.items()},
+                "depth": {str(i): v.tolist() for i, v in f.depth.items()} if f.depth else None,
+            }
+            for f in self.frames
+        ]
+        self.kfile.write_text(json.dumps(rows))
+
+    def _novel(self, room) -> bool:
+        for f in self.frames:
+            if f.camera != self.name:
+                continue
+            if set(f.corners) == set(room):
+                shift = np.mean(
+                    [np.linalg.norm(f.corners[i] - room[i], axis=1).mean() for i in room]
+                )
+                if shift < MIN_SHIFT_PX:
+                    return False
+        return True
+
+    def step(self, img, det, depth):
+        room = {i: np.asarray(c, float) for i, c in det.items() if i in self.spec.markers}
+        if len(room) >= 2 and self._novel(room):
+            dep = (
+                {i: corner_depths(depth, c) for i, c in room.items()} if depth is not None else None
+            )
+            self.frames.append(survey.Frame(self.name, room, dep))
+            self.since += 1
+            self._save_keyframes()
+            if self.since >= self.args.every and self.busy.acquire(blocking=False):
+                self.since = 0
+                threading.Thread(target=self._solve, daemon=True).start()
+        mine = sum(f.camera == self.name for f in self.frames)
+        self.state = {"keyframes": mine, "keyframes_all": len(self.frames), "report": self.report}
+        head = [f"survey {self.name}: {mine} keyframes, {len(room)} markers in view"]
+        return head + self.report[:1]
+
+    def sizes(self):
+        return {i: self.spec.size_m for i in self.spec.markers} | {
+            i: self.spec.source_size_m for i in SOURCE_IDS
+        }
+
+    def _solve(self, final: bool = False):
+        try:
+            self.last = survey.solve_survey(self.spec, self.cams, list(self.frames))
+            self.report = survey.format_report(self.last)
+            print("\n".join(self.report), flush=True)
+            if self.args.write:
+                out = Path(self.args.config) / "markers.survey.toml"
+                out.write_text(survey.markers_toml(self.last, self.spec.size_m))
+                if final:
+                    print(f"wrote {out}")
+        except Exception as e:  # a bad early solve must not stop the capture
+            self.report = [f"solve failed: {e}"]
+            print(self.report[0], flush=True)
+        finally:
+            if not final:
+                self.busy.release()
+
+    def finish(self):
+        with self.busy:
+            if len(self.frames) >= 2:
+                self._solve(final=True)
+            else:
+                print("too few keyframes to solve")
+
+
+class PoseMode(Mode):
+    def __init__(self, args, cam, name):
+        super().__init__(args, cam, name)
+        self.size_m, self.markers = camcal.load_markers(args.markers)
+        self.pose: camcal.Pose | None = None
+
+    def step(self, img, det, depth):
+        try:
+            self.pose = camcal.solve_pose(
+                det, self.markers, self.size_m, self.intr.K, self.intr.dist
+            )
+        except ValueError as e:
+            self.state = {"pose": None, "error": str(e), "seen": sorted(det)}
+            return [f"pose: none ({e})"]
+        p = self.pose
+        pos, facing = p.mic_array()
+        self.state = {
+            "position": p.position, "yaw_deg": p.yaw_deg, "pitch_deg": p.pitch_deg,
+            "reproj_px": p.reproj_px, "ids": list(p.marker_ids),
+            "room_toml": {"position": list(pos), "facing_deg": facing},
+        }  # fmt: skip
+        return [
+            f"pos {p.position[0]:.3f} {p.position[1]:.3f} {p.position[2]:.3f} m",
+            f"yaw {p.yaw_deg:.1f} pitch {p.pitch_deg:.1f} reproj {p.reproj_px:.2f} px "
+            f"ids {list(p.marker_ids)}",
+        ]
+
+    def sizes(self):
+        return {i: self.size_m for i in self.markers}
+
+    def finish(self):
+        p = self.pose
+        if p is None:
+            print("no pose found; nothing written")
+            return
+        pos, facing = p.mic_array()
+        print(
+            f'\nconfig/room.toml, [[array]] name = "{self.args.array or self.name}":\n'
+            f"position = {list(pos)}\nfacing_deg = {facing}\n"
+            f"(camera z {p.position[2]:.2f} m, pitch {p.pitch_deg:.1f}, "
+            f"reproj {p.reproj_px:.2f} px)"
+        )
+        if self.args.write:
+            out = Path(self.args.config) / "cameras" / f"{self.name}_pose.json"
+            camcal.save_pose(out, self.name, p)
+            print(f"wrote {out}")
+
+
+class TrackMode(Mode):
+    def __init__(self, args, cam, name):
+        super().__init__(args, cam, name)
+        self.size_m, self.markers = camcal.load_markers(args.markers)
+        spec_path = Path(args.survey)
+        self.tag_m = survey.load_survey(spec_path).source_size_m if spec_path.exists() else 0.10
+        pose_path = Path(args.config) / "cameras" / f"{name}_pose.json"
+        self.saved = camcal.load_pose(pose_path) if pose_path.exists() else None
+        self.status: dict | None = None
+        self.status_t = 0.0
+        self.writer = None
+        self.fh = None
+        self.cols: list[str] = []
+
+    def sizes(self):
+        return {i: self.size_m for i in self.markers} | {i: self.tag_m for i in SOURCE_IDS}
+
+    def _poll(self) -> dict | None:
+        if self.args.no_status or time.time() - self.status_t < 0.25:
+            return self.status
+        self.status_t = time.time()
+        try:
+            with urllib.request.urlopen(self.args.status_url, timeout=0.3) as r:
+                self.status = json.load(r)
+        except (OSError, ValueError):
+            self.status = None
+        return self.status
+
+    def step(self, img, det, depth):
+        pose = self.saved
+        try:
+            pose = camcal.solve_pose(det, self.markers, self.size_m, self.intr.K, self.intr.dist)
+        except ValueError:
+            pass
+        if pose is None:
+            self.state = {"error": "no room marker in view and no saved pose"}
+            return ["track: no camera pose (show a room marker or run pose --write)"]
+        R = camcal.camera_rotation(pose.yaw_deg, pose.pitch_deg)
+        pos = np.asarray(pose.position)
+        found, lines = {}, []
+        for i, c in det.items():
+            if i not in SOURCE_IDS:
+                continue
+            tp = tag_pose(c, self.tag_m, self.intr.K, self.intr.dist)
+            if tp is None:
+                continue
+            p = pos + R.T @ tp[1]
+            found[i] = p
+            lines.append(f"tag {i}: {p[0]:.2f} {p[1]:.2f} {p[2]:.2f} m")
+        st = self._poll()
+        self.state = {"tags": {str(i): p.tolist() for i, p in found.items()}, "status": st}
+        if found and self.args.log:
+            self._log(found, st)
+        return [f"track {self.name}: camera at {pos[0]:.2f} {pos[1]:.2f} {pos[2]:.2f}"] + lines
+
+    def _log(self, found, st):
+        bear = (st or {}).get("bearings") or {}
+        if self.writer is None:
+            self.cols = [f"bearing_{k}" for k in sorted(bear)]
+            new = not Path(self.args.log).exists()
+            self.fh = open(self.args.log, "a", newline="")
+            self.writer = csv.writer(self.fh)
+            if new:
+                self.writer.writerow(
+                    ["t", "tag", "x", "y", "z", *self.cols, "svc_x", "svc_y", "sharpness"]
+                )
+        sp = (st or {}).get("position") or [None, None]
+        for i, p in found.items():
+            self.writer.writerow(
+                [f"{time.time():.3f}", i, *(f"{v:.3f}" for v in p),
+                 *(bear.get(c.removeprefix("bearing_")) for c in self.cols), sp[0], sp[1],
+                 json.dumps((st or {}).get("sharpness"))]
+            )  # fmt: skip
+        self.fh.flush()
+
+    def finish(self):
+        if self.fh:
+            self.fh.close()
+            print(f"wrote {self.args.log}")
+
+
+MODES = {"survey": SurveyMode, "pose": PoseMode, "track": TrackMode}
+
+
+# --- main ----------------------------------------------------------------------------------
+
+
+def main(argv=None) -> int:
+    import cv2
+
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--camera", default="ps3eye", help="kinect, ps3eye or /dev/videoN")
+    ap.add_argument("--name", help="intrinsics/pose name (default: kinect, eye, or the device)")
+    ap.add_argument("--mode", choices=sorted(MODES), default="pose")
+    ap.add_argument("--image", nargs="+", help="image file(s) instead of a camera")
+    ap.add_argument("--video", help="video file instead of a camera")
+    ap.add_argument("--write", action="store_true", help="write the result (see the doc above)")
+    ap.add_argument("--log", help="track mode: CSV to append to")
+    ap.add_argument("--no-http", action="store_true")
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--config", type=Path, default=camcal.CONFIG_DIR)
+    ap.add_argument("--markers", help="default: <config>/markers.toml")
+    ap.add_argument("--survey", help="default: <config>/survey.toml")
+    ap.add_argument("--keyframes", help="default: <config>/survey_frames.json")
+    ap.add_argument("--every", type=int, default=3, help="survey: re-solve every N keyframes")
+    ap.add_argument("--array", help="pose: array name to print in the room.toml snippet")
+    ap.add_argument("--status-url", default=STATUS_URL)
+    ap.add_argument("--no-status", action="store_true")
+    ap.add_argument("--max-frames", type=int, default=0, help="stop after N frames (0 = no limit)")
+    ap.add_argument("--driver-help", action="store_true", help="print the driver-switch commands")
+    args = ap.parse_args(argv)
+    if args.driver_help:
+        print(DRIVER_HELP)
+        return 0
+    args.markers = args.markers or str(args.config / "markers.toml")
+    args.survey = args.survey or str(args.config / "survey.toml")
+    args.keyframes = args.keyframes or str(args.config / "survey_frames.json")
+    name = args.name or NAMES.get(args.camera) or Path(args.camera).name
+    if args.camera == "kinect" and not (args.image or args.video):
+        print("Kinect: depth via libfreenect_sync; `--driver-help` lists the driver commands.")
+
+    src = open_source(args)
+    hub = Hub()
+    if not args.no_http:
+        srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(hub))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print(f"stream: http://localhost:{args.port}/   state: /state.json")
+
+    intr_path = Path(args.config) / "cameras" / f"{name}.json"
+    mode: Mode | None = None
+    n, t0 = 0, time.time()
+    try:
+        while True:
+            got = src.read()
+            if got is None:
+                break
+            img, depth = got
+            if img is None:
+                time.sleep(0.05)
+                continue
+            if mode is None:  # needs the frame size for the fallback intrinsics
+                try:
+                    intr = camcal.load_intrinsics(intr_path)
+                except (OSError, KeyError, ValueError):
+                    intr = approx_intrinsics(name, img.shape)
+                    print(
+                        f"no {intr_path}: using a guessed {HFOV_GUESS.get(name, 60)} deg field "
+                        "of view; positions will be rough. Run camcal intrinsics first."
+                    )
+                mode = MODES[args.mode](args, intr, name)
+            det = camcal.detect_room_markers(img)
+            lines = mode.step(img, det, depth)
+            if depth is not None:
+                lines.append("depth: on")
+            elif args.camera == "kinect":
+                lines.append("depth: OFF (RGB only)")
+            vis = img.copy()
+            draw(vis, det, mode.sizes(), mode.intr.K, mode.intr.dist, lines)
+            ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            n += 1
+            hub.publish(
+                jpg.tobytes() if ok else b"",
+                {"mode": args.mode, "camera": name, "frames": n, "fps": n / (time.time() - t0),
+                 "seen": sorted(det), "depth": depth is not None, **mode.state},
+            )  # fmt: skip
+            if args.max_frames and n >= args.max_frames:
+                break
+            if src.finite and isinstance(src, ImageSource) and args.no_http:
+                continue
+            time.sleep(0.05 if not src.finite else 0.2)
+        if not args.no_http and not args.max_frames:
+            print("source finished; still serving the last frame. Ctrl-C to exit.")
+            while True:
+                time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        src.close()
+        if mode is not None:
+            mode.finish()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

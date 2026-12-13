@@ -11,3 +11,5 @@ __pycache__/
 /data/
 /.claude/worktrees/
 models/
+/config/survey_frames.json
+/config/markers.survey.toml

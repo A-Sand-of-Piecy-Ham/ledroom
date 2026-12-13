@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Floor plan of the room as solved: markers with uncertainty, walls, cameras, mic arrays.
+
+  uv run --with matplotlib scripts/room-plan plan.png
+  uv run --with matplotlib scripts/room-plan plan.png --markers config/markers.survey.toml
+
+Draws, from config/ (or --config): every marker of config/markers.survey.toml (else
+markers.toml) as its outline seen from above (wall markers are a short line; floor and ceiling
+markers are squares, green and blue), with an ellipse of --sigma standard deviations (default 2)
+from the `+-(sx, sy, sz) cm` comment the survey writes; the walls y = 0, y = MAX_Y and the x of
+the low-x wall (X0), and MAX_X dotted as the soft reference, from the survey's `# NAME = value`
+comments; both cameras (config/cameras/<name>_pose.json + <name>.json) with their field-of-view
+wedge; and the mic arrays and LED path of room.toml with each array's facing.
+The ellipses are axis-aligned (the file keeps only the per-axis sigma, not the covariance).
+"""
+
+import argparse
+import math
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.patches import Ellipse, Polygon, Wedge
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ledroom import camcal  # noqa: E402
+
+WEDGE_RANGE_M = 1.5
+KIND_COLOUR = {"wall": "black", "floor": "tab:green", "ceiling": "tab:blue"}
+SIGMA_RE = re.compile(
+    r"#\s*rms [\d.]+ px, \+-\(([\d.]+), ([\d.]+), ([\d.]+)\) cm\s*\n\[\[marker\]\]\s*\nid = (\d+)"
+)
+SHARED_RE = re.compile(r"^#\s*(\w+) = ([-\d.]+)\s*\(\+-([\d.]+) cm\)", re.M)
+
+
+def parse_comments(text: str) -> tuple[dict[int, tuple[float, float, float]], dict[str, float]]:
+    """(id -> (sx, sy, sz) metres, shared name -> value) from a survey-written markers file."""
+    sig = {
+        int(i): (float(a) / 100, float(b) / 100, float(c) / 100)
+        for a, b, c, i in SIGMA_RE.findall(text)
+    }
+    shared = {n: float(v) for n, v, _ in SHARED_RE.findall(text)}
+    return sig, shared
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("out", nargs="?", default="room-plan.png")
+    ap.add_argument("--config", type=Path, default=camcal.CONFIG_DIR)
+    ap.add_argument("--markers", type=Path, help="default: markers.survey.toml, else markers.toml")
+    ap.add_argument("--sigma", type=float, default=2.0, help="ellipse size in standard deviations")
+    args = ap.parse_args()
+
+    mpath = args.markers
+    if mpath is None:
+        mpath = args.config / "markers.survey.toml"
+        if not mpath.exists():
+            mpath = args.config / "markers.toml"
+    size_m, markers = camcal.load_markers(mpath)
+    sig, shared = parse_comments(mpath.read_text())
+
+    fig, ax = plt.subplots(figsize=(9, 8))
+    pts = [m.center[:2] for m in markers.values()]
+
+    for m in markers.values():
+        poly = camcal.marker_corners_world(m, size_m)[:, :2]
+        colour = KIND_COLOUR.get(m.kind, "grey")
+        if m.kind == "wall":
+            ax.plot(poly[:, 0], poly[:, 1], "-", color=colour, lw=3)
+        else:
+            ax.add_patch(Polygon(poly, closed=True, fc=colour, ec=colour, alpha=0.6))
+        ax.annotate(f"{m.id}", m.center[:2], textcoords="offset points", xytext=(5, 5), fontsize=8)
+        if m.id in sig:
+            sx, sy, _ = sig[m.id]
+            k = 2 * args.sigma
+            ax.add_patch(Ellipse(m.center[:2], max(sx * k, 1e-3), max(sy * k, 1e-3), fill=False,
+                                 ec=colour, ls=":", lw=1))  # fmt: skip
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    room = args.config / "room.toml"
+    arrays, led_path = [], []
+    if room.exists():
+        data = tomllib.loads(room.read_text())
+        arrays, led_path = data.get("array", []), data.get("leds", {}).get("path", [])
+    for a in arrays:
+        x, y = a["position"]
+        f = math.radians(a.get("facing_deg", 0.0))
+        ax.plot(x, y, "^", color="tab:purple", ms=10)
+        ax.annotate(f"array {a['name']}", (x, y), textcoords="offset points", xytext=(6, -14),
+                    color="tab:purple")  # fmt: skip
+        ax.arrow(x, y, 0.4 * math.cos(f), 0.4 * math.sin(f), color="tab:purple", head_width=0.06)
+        xs.append(x)
+        ys.append(y)
+    if led_path:
+        lp = np.array(led_path, float).reshape(-1, 2)
+        ax.plot(lp[:, 0], lp[:, 1], "-", color="gold", lw=2, label="LED path")
+        xs += lp[:, 0].tolist()
+        ys += lp[:, 1].tolist()
+
+    for pose_file in sorted((args.config / "cameras").glob("*_pose.json")):
+        name = pose_file.name.removesuffix("_pose.json")
+        try:
+            c = camcal.load_camera_view(name, args.config)
+        except (OSError, KeyError, ValueError):
+            pose = camcal.load_pose(pose_file)  # no intrinsics yet: draw the position and heading
+            c = camcal.CamView(name, pose.position[0], pose.position[1], pose.yaw_deg, 60.0)
+        ax.add_patch(Wedge((c.x, c.y), WEDGE_RANGE_M, c.yaw_deg - c.hfov_deg / 2,
+                           c.yaw_deg + c.hfov_deg / 2, fill=False, ec="tab:red"))  # fmt: skip
+        ax.plot(c.x, c.y, "o", color="tab:red")
+        ax.annotate(f"camera {c.name}", (c.x, c.y), textcoords="offset points", xytext=(6, 8),
+                    color="tab:red")  # fmt: skip
+        xs.append(c.x)
+        ys.append(c.y)
+
+    lo = np.array([min(xs), min(ys)]) - 0.5
+    hi = np.array([max(xs), max(ys)]) + 0.5
+    for name, value in shared.items():
+        if name == "MAX_Y":
+            ax.axhline(value, color="grey", lw=2, label=f"wall y = MAX_Y = {value:.2f}")
+        elif name == "X0":
+            ax.axvline(value, color="grey", lw=2, label=f"wall x = X0 = {value:.2f}")
+        elif name == "MAX_X":
+            ax.axvline(value, color="grey", lw=1, ls=":", label=f"MAX_X = {value:.2f} (soft)")
+    ax.axhline(0.0, color="grey", lw=2, label="wall y = 0")
+    ax.set_xlim(lo[0], hi[0])
+    ax.set_ylim(lo[1], hi[1])
+    ax.set_aspect("equal")
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    ax.set_title(f"{mpath.name}: {len(markers)} markers, ellipses at {args.sigma:g} sigma")
+    ax.legend(loc="upper right", fontsize=8)
+    ax.grid(alpha=0.3)
+    fig.savefig(args.out, dpi=130, bbox_inches="tight")
+    print(f"wrote {args.out}: {len(markers)} markers, {len(arrays)} arrays, "
+          f"{len(list((args.config / 'cameras').glob('*_pose.json')))} camera poses")  # fmt: skip
+
+
+if __name__ == "__main__":
+    main()
