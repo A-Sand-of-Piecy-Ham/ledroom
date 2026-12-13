@@ -53,15 +53,18 @@ POSE_PERIOD_S = 0.5  # `pose` live loop: about 2 Hz
 class Marker:
     """One printed marker fixed in the room.
 
-    ``kind`` is "wall" (vertical) or "floor" (lying face up). For a wall marker
-    ``yaw_deg`` is the direction its face points (its normal, in the floor plane);
-    for a floor marker it is the direction of the marker's top edge.
+    ``kind`` is "wall" (vertical), "floor" (lying face up) or "ceiling" (face down).
+    For a wall marker ``yaw_deg`` is the direction its face points (its normal, in the
+    floor plane); for a floor or ceiling marker it is the direction of the marker's top
+    edge. ``roll_deg`` turns the marker about its normal, counter-clockwise as seen by
+    someone looking at the face (0 = upright wall marker; the survey solves it).
     """
 
     id: int
     center: tuple[float, float, float]
     kind: str
     yaw_deg: float
+    roll_deg: float = 0.0
 
 
 def marker_axes(marker: Marker) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -70,12 +73,17 @@ def marker_axes(marker: Marker) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if marker.kind == "wall":
         normal = np.array([math.cos(yaw), math.sin(yaw), 0.0])
         up = np.array([0.0, 0.0, 1.0])
-    elif marker.kind == "floor":
-        normal = np.array([0.0, 0.0, 1.0])
+    elif marker.kind in ("floor", "ceiling"):
+        normal = np.array([0.0, 0.0, 1.0 if marker.kind == "floor" else -1.0])
         up = np.array([math.cos(yaw), math.sin(yaw), 0.0])
     else:
-        raise ValueError(f"marker {marker.id}: kind must be 'wall' or 'floor', got {marker.kind!r}")
+        raise ValueError(
+            f"marker {marker.id}: kind must be 'wall', 'floor' or 'ceiling', got {marker.kind!r}"
+        )
     right = np.cross(-normal, up)  # viewer looks along -normal
+    if marker.roll_deg:
+        c, s = math.cos(math.radians(marker.roll_deg)), math.sin(math.radians(marker.roll_deg))
+        up, right = up * c + np.cross(normal, up) * s, right * c + np.cross(normal, right) * s
     return right, up, normal
 
 
@@ -105,6 +113,7 @@ def load_markers(path: Path | str) -> tuple[float, dict[int, Marker]]:
             tuple(float(v) for v in m["center"]),
             m["kind"],
             float(m.get("yaw_deg", 0.0)),
+            float(m.get("roll_deg", 0.0)),
         )
         marker_axes(mk)  # validates kind
         markers[mk.id] = mk

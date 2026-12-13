@@ -1,0 +1,86 @@
+# Copy to config/survey.toml (git-ignored). What the owner knows about the markers; the
+# survey solver (`scripts/camera-live --mode survey`, ledroom/survey.py) fills in the rest and
+# writes config/markers.toml. Metres, degrees, room frame (x, y on the floor, z up).
+#
+# Per marker: kind (wall | floor | ceiling), yaw_deg for walls (direction the face points:
+# 90 on the y = 0 wall, 270 on the y = MAX_Y wall, 0 on the low-x wall), and x / y / z of the
+# centre. Each coordinate is a number, a shared unknown ("MAX_X", "MAX_X - 0.11", "H"), or
+# left out = free. Floor and ceiling markers have an unknown rotation; walls are assumed
+# upright and a small roll is solved.
+#
+# Shared unknowns need a starting guess (rough is fine). MAX_X is a soft reference, not a
+# wall: it only ties the x of ids 0 and 2 together.
+
+size_m = 0.150          # printed black square of the room markers, measured
+source_size_m = 0.100   # source tags ids 20-25, nominal, unmeasured: set it once measured
+
+[shared]
+MAX_X = 4.0
+MAX_Y = 3.5
+H = 2.5
+X0 = 0.0                # x of the low-x wall (id 18's wall)
+
+# --- wall y = 0 (faces +y) ---
+[[marker]]
+id = 0
+kind = "wall"
+yaw_deg = 90.0
+x = "MAX_X - 0.11"
+y = 0.0
+z = 2.02
+
+[[marker]]
+id = 5
+kind = "wall"
+yaw_deg = 90.0
+y = 0.0
+
+[[marker]]
+id = 1
+kind = "wall"
+yaw_deg = 90.0
+x = 0.11
+y = 0.0
+
+# --- wall y = MAX_Y (faces -y) ---
+[[marker]]
+id = 2
+kind = "wall"
+yaw_deg = 270.0
+x = "MAX_X - 0.11"
+y = "MAX_Y"
+
+[[marker]]
+id = 4
+kind = "wall"
+yaw_deg = 270.0
+y = "MAX_Y"
+
+# --- low-x wall (faces +x) ---
+[[marker]]
+id = 18
+kind = "wall"
+yaw_deg = 0.0
+x = "X0"
+
+# --- floor ---
+[[marker]]
+id = 3
+kind = "floor"
+z = 0.0
+
+[[marker]]
+id = 7
+kind = "floor"
+z = 0.0
+
+# --- ceiling (face down) ---
+[[marker]]
+id = 19
+kind = "ceiling"
+z = "H"
+
+[[marker]]
+id = 17
+kind = "ceiling"
+z = "H"

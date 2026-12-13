@@ -6,6 +6,7 @@ __pycache__/
 *.egg-info/
 /config/room.toml
 /config/markers.toml
+/config/survey.toml
 /config/cameras/
 /data/
 /.claude/worktrees/
