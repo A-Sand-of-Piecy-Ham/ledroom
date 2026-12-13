@@ -338,6 +338,70 @@ class Frame:
     )
     image: str | None = None  # archived keyframe JPEG, relative to the config directory
     depth_png: str | None = None  # archived 16-bit depth PNG (mm), same base
+    sigma_px: dict[int, np.ndarray] | None = None  # id -> (4,) corner sigma, px; None = default
+    n_avg: int = 1  # stationary frames averaged into this keyframe
+
+
+STILL_PX = 0.5  # camera counts as still when the mean corner motion stays under this, px
+STILL_S = 0.5  # ... for this long, s
+SIGMA_FLOOR_PX = 0.1  # the corner sigma of an averaged keyframe never goes below this, px
+MAX_SIGMA_ANGLE_DEG = 70.0  # 1/cos(view angle) is capped at this angle
+
+
+def corner_sigma(
+    samples: list[np.ndarray], angle_deg: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average ``samples`` ((4, 2) corners of one marker over N still frames) and give sigmas.
+
+    Per-corner sigma is the empirical standard deviation over the N frames divided by sqrt(N),
+    floored at ``SIGMA_FLOOR_PX`` (N small or the detector quantising makes the empirical value
+    optimistic), then divided by cos of the view angle: a marker seen obliquely constrains
+    the position along its normal worse.
+    """
+    s = np.asarray(samples, float)
+    n = len(s)
+    mean = s.mean(axis=0)
+    std = np.sqrt(s.var(axis=0, ddof=1).mean(axis=1)) if n > 1 else np.zeros(4)
+    sig = np.maximum(std / math.sqrt(n), SIGMA_FLOOR_PX)
+    cosang = math.cos(math.radians(min(max(angle_deg, 0.0), MAX_SIGMA_ANGLE_DEG)))
+    return mean, sig / cosang
+
+
+class StillGate:
+    """Emit an averaged observation once the camera has been still for ``seconds``.
+
+    ``add(t, room, extra)`` takes one frame's marker corners (id -> (4, 2)) and any payload
+    (the depth image). It returns ``None`` until the window of frames with the same marker set
+    spans ``seconds`` and its mean corner motion about the window mean is under ``max_px``;
+    then it returns ``(room_samples, extras)``, lists with one entry per frame, and restarts.
+    """
+
+    def __init__(self, max_px: float = STILL_PX, seconds: float = STILL_S):
+        self.max_px, self.seconds = max_px, seconds
+        self.win: list[tuple[float, dict[int, np.ndarray], object]] = []
+
+    def add(self, t, room, extra=None):
+        if not room:
+            self.win = []
+            return None
+        if self.win and set(self.win[-1][1]) != set(room):
+            self.win = []
+        self.win.append((t, {i: np.asarray(c, float) for i, c in room.items()}, extra))
+        while len(self.win) > 1 and not self._still():
+            self.win.pop(0)  # drop the oldest until the rest is still
+        if len(self.win) >= 3 and self.win[-1][0] - self.win[0][0] >= self.seconds:
+            out = ([w[1] for w in self.win], [w[2] for w in self.win])
+            self.win = []
+            return out
+        return None
+
+    def _still(self) -> bool:
+        ids = list(self.win[0][1])
+        mean = {i: np.mean([w[1][i] for w in self.win], axis=0) for i in ids}
+        motion = np.mean(
+            [np.linalg.norm(w[1][i] - mean[i], axis=1).mean() for w in self.win for i in ids]
+        )
+        return bool(motion < self.max_px)
 
 
 @dataclass
@@ -670,18 +734,21 @@ class _Problem:
         self.nxr0 = np.cross(self.n0, self.right0)
         self.nxu0 = np.cross(self.n0, self.up0)
         # observations
-        o_f, o_m, pix, dep, fx, fy, cx, cy = [], [], [], [], [], [], [], []
+        o_f, o_m, pix, dep, fx, fy, cx, cy, sig = [], [], [], [], [], [], [], [], []
         for f in self.fids:
             K = cams[frames[f].camera].K
             for i in pix_u[f]:
                 if i not in mpos:
                     continue
+                own = (frames[f].sigma_px or {}).get(i)
+                sig.append(px_sigma * np.ones(4) if own is None else np.asarray(own, float))
                 o_f.append(fpos[f]), o_m.append(mpos[i]), pix.append(pix_u[f][i])
                 dep.append(depth[f].get(i, np.zeros(4)) if depth[f] else np.zeros(4))
                 fx.append(K[0, 0]), fy.append(K[1, 1]), cx.append(K[0, 2]), cy.append(K[1, 2])
         self.o_f, self.o_m = np.array(o_f), np.array(o_m)
         self.o_pix, self.o_dep = np.array(pix), np.array(dep, dtype=float)
         self.o_k = np.array([fx, fy, cx, cy]).T
+        self.o_sig = np.array(sig, dtype=float).reshape(-1, 4)  # corner sigma, px, per obs
         self.n_obs, self.npar, self.F = len(o_f), npar, F
         # which observations each parameter touches
         by_f = [np.flatnonzero(self.o_f == k) for k in range(F)]
@@ -742,8 +809,9 @@ class _Problem:
         u = k[:, 0:1] * Xc[..., 0] / z + k[:, 2:3]
         v = k[:, 1:2] * Xc[..., 1] / z + k[:, 3:4]
         out = np.zeros((len(idx), 4, 3))
-        out[..., 0] = (u - self.o_pix[idx][..., 0]) / self.px_sigma
-        out[..., 1] = (v - self.o_pix[idx][..., 1]) / self.px_sigma
+        sg = self.o_sig[idx]
+        out[..., 0] = (u - self.o_pix[idx][..., 0]) / sg
+        out[..., 1] = (v - self.o_pix[idx][..., 1]) / sg
         d = self.o_dep[idx]
         dm = p[self.s_idx] * d + p[self.b_idx] if self.s_idx >= 0 else d
         out[..., 2] = np.where(d > 0, (Xc[..., 2] - dm) / depth_sigma(d), 0.0)
@@ -894,7 +962,7 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
     }
     markers, rms, sigma, cov_xy = {}, {}, {}, {}
     rr = r.reshape(-1, 4, 3)
-    px_err = np.hypot(rr[..., 0], rr[..., 1]) * prob.px_sigma  # px, per corner
+    px_err = np.hypot(rr[..., 0], rr[..., 1]) * prob.o_sig  # px, per corner
     for k, i in enumerate(prob.mids):
         ms = spec.markers[i]
         phi = float(p[prob.phi_idx[k]])

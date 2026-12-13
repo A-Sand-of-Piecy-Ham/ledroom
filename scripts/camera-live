@@ -390,6 +390,7 @@ class SurveyMode(Mode):
         self.cams[name] = survey.Camera(name, cam.K, cam.dist)
         self.since = 0
         self.rejected: dict[int, str] = {}
+        self.gate = survey.StillGate()
         self.report: list[str] = []
         self.busy = threading.Lock()
         self.last: survey.SurveyResult | None = None
@@ -412,6 +413,10 @@ class SurveyMode(Mode):
                     else None,
                     d.get("image"),
                     d.get("depth_png"),
+                    {int(i): np.array(v) for i, v in d["sigma_px"].items()}
+                    if d.get("sigma_px")
+                    else None,
+                    d.get("n_avg", 1),
                 )
             )
             if d["camera"] not in self.cams:
@@ -435,6 +440,10 @@ class SurveyMode(Mode):
                 else None,
                 "image": f.image,
                 "depth_png": f.depth_png,
+                "sigma_px": {str(i): v.tolist() for i, v in f.sigma_px.items()}
+                if f.sigma_px
+                else None,
+                "n_avg": f.n_avg,
             }
             for f in self.frames
         ]
@@ -459,6 +468,29 @@ class SurveyMode(Mode):
             depth_png = f"{stem}_depth.png"
         return image, depth_png
 
+    def _integrate(self, rooms, extras):
+        """Average N still frames: corners, plane-fit depth, and the per-corner sigma.
+
+        Returns (room, depth, depth_info, sigma_px, N). Depth per marker is the mean of the
+        frames where its plane fit worked; sigma comes from survey.corner_sigma.
+        """
+        K, dist = self.intr.K, self.intr.dist
+        room, sigma, dep, info = {}, {}, {}, {}
+        for i in rooms[0]:
+            mean, _ = survey.corner_sigma([r[i] for r in rooms])
+            ang = camcal.view_angle_deg(mean, K, dist) or 0.0
+            room[i], sigma[i] = survey.corner_sigma([r[i] for r in rooms], ang)
+            fits = []
+            for r, (_, d) in zip(rooms, extras, strict=True):
+                if d is not None:
+                    dd, ii = plane_depths(d, {i: r[i]}, K, dist)
+                    if i in dd:
+                        fits.append((dd[i], ii[i]))
+            if fits:
+                dep[i] = np.mean([f[0] for f in fits], axis=0)
+                info[i] = dict(fits[-1][1], frames=len(fits))
+        return room, dep, info, sigma, len(rooms)
+
     def _novel(self, room) -> bool:
         for f in self.frames:
             if f.camera != self.name:
@@ -474,15 +506,17 @@ class SurveyMode(Mode):
     def step(self, img, det, depth):
         room = {i: np.asarray(c, float) for i, c in det.items() if i in self.spec.markers}
         room, self.rejected = camcal.screen_detections(room, self.intr.K, self.intr.dist)
-        if len(room) >= 2 and self._novel(room):
-            dep, info = (
-                plane_depths(depth, room, self.intr.K, self.intr.dist)
-                if depth is not None
-                else (None, None)
-            )
-            image, depth_png = self._archive(img, depth)
+        got = self.gate.add(
+            time.monotonic(), room if len(room) >= 2 else {}, (img.copy(), depth)
+        )
+        if got is not None:
+            room, dep, info, sigma, n = self._integrate(*got)
+        if got is not None and self._novel(room):
+            image, depth_png = self._archive(*got[1][-1])  # the last frame stands for the image
             self.frames.append(
-                survey.Frame(self.name, room, dep or None, info or None, image, depth_png)
+                survey.Frame(
+                    self.name, room, dep or None, info or None, image, depth_png, sigma, n
+                )
             )
             self.since += 1
             self._save_keyframes()

@@ -434,3 +434,44 @@ def test_screen_detections_rejects_bowtie_tiny_and_edge_on():
     assert sorted(kept) == [1]
     assert "convex" in why[2] and "px" in why[3] and "off face-on" in why[4]
     assert camcal.view_angle_deg(good, kk, d0) < 15
+
+
+# --- B. stationary keyframes ----------------------------------------------------------------
+
+
+def test_corner_sigma_averages_floors_and_widens_with_angle():
+    rng = np.random.default_rng(0)
+    base = np.array([[0, 0], [100, 0], [100, 100], [0, 100]], float)
+    obs = [base + rng.normal(0, 0.4, base.shape) for _ in range(16)]
+    mean, sig = survey.corner_sigma(obs)
+    assert np.abs(mean - base).max() < 0.4 and np.all(sig > 0.05) and np.all(sig < 0.2)
+    _, floored = survey.corner_sigma([base] * 8)
+    assert np.allclose(floored, survey.SIGMA_FLOOR_PX)
+    _, oblique = survey.corner_sigma([base] * 8, 60.0)
+    assert np.allclose(oblique, survey.SIGMA_FLOOR_PX / np.cos(np.radians(60.0)))
+
+
+def test_still_gate_waits_for_stillness_and_restarts_on_motion():
+    gate = survey.StillGate(0.5, 0.5)
+    base = np.array([[0, 0], [100, 0], [100, 100], [0, 100]], float)
+    out = None
+    for k in range(10):  # moving 5 px per frame: never still
+        assert gate.add(k * 0.1, {1: base + 5 * k}) is None
+    for k in range(10, 20):  # then still
+        out = gate.add(k * 0.1, {1: base + 50}) or out
+    assert out is not None and len(out[0]) >= 3
+    assert all(np.allclose(r[1], base + 50) for r in out[0])
+
+
+def test_per_observation_sigma_changes_the_weighting():
+    noisy = ts.make_frames(2, noise=0.5)
+    spec = survey.load_survey(ts.EXAMPLE)
+    # frames carrying a tiny sigma are trusted more: same data, different weights
+    tight = [
+        survey.Frame(f.camera, f.corners, f.depth, sigma_px={i: np.full(4, 0.1) for i in f.corners})
+        for f in noisy
+    ]
+    a = survey.solve_survey(spec, ts.CAMS, noisy)
+    b = survey.solve_survey(spec, ts.CAMS, tight)
+    assert a.rms_px != b.rms_px
+    assert max(max(s) for s in b.sigma_m.values()) < max(max(s) for s in a.sigma_m.values())
