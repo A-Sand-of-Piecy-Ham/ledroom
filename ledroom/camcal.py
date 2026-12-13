@@ -65,6 +65,7 @@ class Marker:
     kind: str
     yaw_deg: float
     roll_deg: float = 0.0
+    size_m: float | None = None  # this marker's own side; None = the file's default size_m
 
 
 def marker_axes(marker: Marker) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -91,7 +92,7 @@ def marker_corners_world(marker: Marker, size_m: float) -> np.ndarray:
     """(4, 3) corners in OpenCV's order: top-left, top-right, bottom-right, bottom-left."""
     right, up, _ = marker_axes(marker)
     c = np.asarray(marker.center, dtype=float)
-    h = size_m / 2.0
+    h = (marker.size_m or size_m) / 2.0  # a printed marker's measured side beats the default
     return np.array(
         [
             c - right * h + up * h,
@@ -114,6 +115,7 @@ def load_markers(path: Path | str) -> tuple[float, dict[int, Marker]]:
             m["kind"],
             float(m.get("yaw_deg", 0.0)),
             float(m.get("roll_deg", 0.0)),
+            float(m["size_m"]) if "size_m" in m else None,
         )
         marker_axes(mk)  # validates kind
         markers[mk.id] = mk
@@ -266,9 +268,61 @@ class Pose:
     reproj_px: float  # mean reprojection error over all corners used
     marker_ids: tuple[int, ...]
 
-    def mic_array(self) -> tuple[tuple[float, float], float]:
-        """(position, facing_deg) to put in room.toml: the optical axis is broadside."""
-        return (round(self.position[0], 3), round(self.position[1], 3)), round(self.yaw_deg, 1)
+    def mic_array(self, offset: ArrayOffset | None = None) -> tuple[tuple[float, float], float]:
+        """(position, facing_deg) to put in room.toml: the optical axis is broadside.
+
+        With ``offset`` the array centre is the camera centre plus the offset (given in camera
+        axes) rotated into the room, and the facing gets the offset's yaw added.
+        """
+        if offset is None:
+            return (round(self.position[0], 3), round(self.position[1], 3)), round(self.yaw_deg, 1)
+        R = camera_rotation(self.yaw_deg, self.pitch_deg)
+        pos = np.asarray(self.position) + R.T @ np.array([offset.x, offset.y, offset.z])
+        return (round(float(pos[0]), 3), round(float(pos[1]), 3)), round(
+            self.yaw_deg + offset.yaw_deg, 1
+        )
+
+
+@dataclass(frozen=True)
+class ArrayOffset:
+    """Mic-array centre in camera axes (x right, y down, z forward; metres) and its yaw."""
+
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    yaw_deg: float = 0.0  # array broadside direction minus the optical axis, CCW
+    verified: bool = False  # measured on this rig, not a catalogue guess
+    note: str = ""
+
+
+# Starting values by camera name (config/cameras/<name>.json); unverified until measured.
+DEFAULT_ARRAY_OFFSETS = {
+    "kinect": ArrayOffset(
+        0.0,
+        0.03,
+        0.0,
+        note="unverified: the Kinect v1's microphone bar sits under the lens; 3 cm is a guess",
+    ),
+    "eye": ArrayOffset(note="unverified: measure with the ruler (array centre to lens centre)"),
+}
+
+
+def load_array_offset(config_dir: Path | str, name: str) -> ArrayOffset:
+    """``<config>/cameras/<name>_array_offset.toml`` (keys x, y, z, yaw_deg, note), else the
+    default for the camera name, else zero. A file counts as verified."""
+    path = Path(config_dir) / "cameras" / f"{name}_array_offset.toml"
+    if path.exists():
+        with open(path, "rb") as f:
+            d = tomllib.load(f)
+        return ArrayOffset(
+            float(d.get("x", 0.0)),
+            float(d.get("y", 0.0)),
+            float(d.get("z", 0.0)),
+            float(d.get("yaw_deg", 0.0)),
+            True,
+            str(d.get("note", "")),
+        )
+    return DEFAULT_ARRAY_OFFSETS.get(name, ArrayOffset(note="no offset configured"))
 
 
 def camera_rotation(yaw_deg: float, pitch_deg: float = 0.0) -> np.ndarray:
@@ -292,6 +346,69 @@ def detect_room_markers(image: np.ndarray) -> dict[int, np.ndarray]:
     if ids is None:
         return {}
     return {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners, strict=True)}
+
+
+MIN_SIDE_PX = 20.0  # a marker whose shortest side is under this has corners good to no better
+MAX_VIEW_ANGLE_DEG = 70.0  # beyond this the marker is seen nearly edge-on and its pose flips
+
+
+def view_angle_deg(corners: np.ndarray, K: np.ndarray, dist: np.ndarray) -> float | None:
+    """Angle between a marker's plane normal and the ray to its centre (0 = face on)."""
+    import cv2
+
+    ok, rvec, tvec = cv2.solvePnP(
+        LOCAL_UNIT_SQUARE,
+        np.asarray(corners, np.float64).reshape(4, 2),
+        K,
+        dist,
+        flags=cv2.SOLVEPNP_IPPE_SQUARE,
+    )
+    if not ok:
+        return None
+    normal = cv2.Rodrigues(rvec)[0][:, 2]
+    ray = tvec.reshape(3) / np.linalg.norm(tvec)
+    return math.degrees(math.acos(min(1.0, abs(float(normal @ ray)))))
+
+
+LOCAL_UNIT_SQUARE = np.array([[-0.5, 0.5, 0], [0.5, 0.5, 0], [0.5, -0.5, 0], [-0.5, -0.5, 0]])
+
+
+def screen_detections(
+    detections: dict[int, np.ndarray],
+    K: np.ndarray,
+    dist: np.ndarray,
+    *,
+    min_side_px: float = MIN_SIDE_PX,
+    max_angle_deg: float = MAX_VIEW_ANGLE_DEG,
+) -> tuple[dict[int, np.ndarray], dict[int, str]]:
+    """Keep the detections fit for surveying: (kept, {id: reason it was rejected}).
+
+    Rejects a quad that is not convex (a mis-detected or folded corner order), one whose
+    shortest side is under ``min_side_px``, and one seen more than ``max_angle_deg`` from face
+    on, where the corner noise turns into a large pose error and IPPE's two solutions merge.
+    """
+    kept: dict[int, np.ndarray] = {}
+    why: dict[int, str] = {}
+    for i, c in detections.items():
+        q = np.asarray(c, float).reshape(4, 2)
+        edges = np.roll(q, -1, axis=0) - q
+        cross = (
+            edges[:, 0] * np.roll(edges, -1, axis=0)[:, 1]
+            - edges[:, 1] * np.roll(edges, -1, axis=0)[:, 0]
+        )
+        if not (np.all(cross > 0) or np.all(cross < 0)):
+            why[i] = "quad not convex"
+            continue
+        side = float(np.linalg.norm(edges, axis=1).min())
+        if side < min_side_px:
+            why[i] = f"side {side:.0f} px under {min_side_px:.0f}"
+            continue
+        ang = view_angle_deg(q, K, dist)
+        if ang is None or ang > max_angle_deg:
+            why[i] = "no pose" if ang is None else f"seen {ang:.0f} deg off face-on"
+            continue
+        kept[i] = c
+    return kept, why
 
 
 def _pose_from_rt(R: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, float, float]:
@@ -321,7 +438,7 @@ def solve_pose(
     world = np.concatenate([marker_corners_world(markers[i], size_m) for i in ids])
     pix = np.concatenate([np.asarray(detections[i], dtype=np.float64).reshape(4, 2) for i in ids])
     if len(ids) == 1:
-        h = size_m / 2.0
+        h = (markers[ids[0]].size_m or size_m) / 2.0
         local = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
         ok, rvec, tvec = cv2.solvePnP(local, pix, K, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok:

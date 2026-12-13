@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Compare two survey results: per-marker difference in cm and the RMS.
+
+    scripts/survey-compare config/markers.survey.toml other.toml
+
+Two independent surveys of the same room differ by their repeatability (about sqrt(2) times one
+survey's error, if the errors are random); a systematic difference (the same sign for every
+marker) points at a scale or datum problem, such as marker size or the shared values.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ledroom import camcal, survey  # noqa: E402
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("a", type=Path)
+    ap.add_argument("b", type=Path)
+    args = ap.parse_args(argv)
+    size_a, a = camcal.load_markers(args.a)
+    size_b, b = camcal.load_markers(args.b)
+    if abs(size_a - size_b) > 1e-6:
+        print(f"note: marker sizes differ ({size_a} m vs {size_b} m)")
+    diffs, only_a, only_b = survey.compare_markers(a, b)
+    print("\n".join(survey.format_comparison(diffs, only_a, only_b)))
+    return 0 if diffs else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
