@@ -22,6 +22,10 @@ from pathlib import Path
 
 import numpy as np
 
+# The PS3 Eye by its stable udev name: the /dev/videoN number moves when another
+# camera (the Kinect's RGB node) appears or not at boot; it was video9, then video8.
+EYE_DEVICE = "/dev/v4l/by-id/usb-OmniVision_Technologies__Inc._USB_Camera-B4.09.24.1-video-index0"
+
 # v4l2-ctl controls, in order: the manual switches must be set before exposure
 # and gain, which the driver marks inactive while the automatic modes are on.
 # Low exposure and gain keep a lit LED a small spot, not a bloom.
@@ -167,7 +171,7 @@ def load_map(path, count: int) -> np.ndarray:
 
 def run_calibration(
     cfg,
-    device: str = "/dev/video9",
+    device: str = EYE_DEVICE,
     out: str = "config/led_map.json",
     level: int = 80,
     settle_s: float = 0.12,
@@ -231,7 +235,7 @@ def run_calibration(
 
 
 def capture_track(
-    cfg, device: str = "/dev/video9", level: int = 80, settle_s: float = 0.12
+    cfg, device: str = EYE_DEVICE, level: int = 80, settle_s: float = 0.12
 ) -> tuple[np.ndarray, np.ndarray]:
     """Steps 1 to 3 of `run_calibration`: (uv (count, 2) with NaN for unseen LEDs, off frame).
 
