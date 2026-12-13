@@ -258,6 +258,8 @@ class SurveySpec:
     soft_sigma_m: float = SOFT_SIGMA_M  # survey.toml top-level soft_sigma_m
     # measured interior corner angles, "(MAX_X,0)" -> (deg, sigma deg); survey.toml [[corner]]
     corners: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # prior sigma of a wall marker's yaw off its wall's normal (not flat on the wall); 0 = off
+    mount_sigma_deg: float = 0.0
 
     def side(self, marker_id: int) -> float:
         """Side of a printed room marker: its own ``size_m`` if measured, else the default."""
@@ -351,6 +353,7 @@ def load_survey(path: Path | str) -> SurveySpec:
         rulers,
         float(data.get("soft_sigma_m", SOFT_SIGMA_M)),
         corners,
+        float(data.get("mount_sigma_deg", 0.0)),
     )
 
 
@@ -865,6 +868,16 @@ class _Problem:
             if missing:
                 raise ValueError(f"corner {at}: no marker gives a coordinate on {missing}")
             self.corner_rows.append((deg, sd, [(names[n], s) for n, s in _CORNER_LINES[at]]))
+        # mount yaw: a wall marker not flat on its wall faces a little off the wall's normal;
+        # one angle each about z, prior spec.mount_sigma_deg (0 = off, the markers lie flat)
+        self.mount_idx = -np.ones(M, int)
+        if spec.mount_sigma_deg > 0:
+            for i in self.mids:
+                if spec.markers[i].kind == "wall":
+                    self.mount_idx[mpos[i]] = npar
+                    p0.append(0.0)
+                    self.extra_prior.append((npar, math.radians(spec.mount_sigma_deg)))
+                    npar += 1
         self.s_idx = self.b_idx = -1  # depth scale and offset: corrected = s * measured + b
         if depth_bias:
             self.s_idx, self.b_idx = npar, npar + 1
@@ -940,6 +953,8 @@ class _Problem:
                 if self.c_free[k, a] >= 0:
                     self.aff[self.c_free[k, a]] = by_m[k]
             self.aff[self.phi_idx[k]] = by_m[k]
+            if self.mount_idx[k] >= 0:
+                self.aff[self.mount_idx[k]] = by_m[k]
         for j in self.line_param.values():
             users = np.flatnonzero((self.c_line == j).any(axis=1) | (self.own_line == j))
             self.aff[j] = (
@@ -973,7 +988,7 @@ class _Problem:
         c, s = np.cos(ph)[:, None], np.sin(ph)[:, None]
         right = self.right0[mk] * c + self.nxr0[mk] * s
         up = self.up0[mk] * c + self.nxu0[mk] * s
-        if self.line_param:  # a wall marker turns with its wall, about z
+        if self.line_param or (self.mount_idx >= 0).any():  # a wall marker turns about z
             al = self.wall_turn(p)[mk]
             ca, sa = np.cos(al)[:, None], np.sin(al)[:, None]
             right = np.stack(
@@ -1016,10 +1031,12 @@ class _Problem:
     def wall_turn(self, p):
         """(M,) radians each wall marker turns about z with its own wall (0 = as stated).
 
-        A y line y = g + k x turns by +atan k; an x line x = g + k y by -atan k.
+        A y line y = g + k x turns by +atan k; an x line x = g + k y by -atan k. A fitted mount
+        yaw adds on top.
         """
         k = np.where(self.own_line >= 0, p[np.maximum(self.own_line, 0)], 0.0)
-        return np.where(self.own_axis == 1, np.arctan(k), -np.arctan(k))
+        mount = np.where(self.mount_idx >= 0, p[np.maximum(self.mount_idx, 0)], 0.0)
+        return np.where(self.own_axis == 1, np.arctan(k), -np.arctan(k)) + mount
 
     def resid(self, p, idx):
         """(len(idx), 12) normalised residuals: 8 reprojection, 4 depth."""
