@@ -22,7 +22,9 @@ def _leds_markers(args) -> int:
     from .effects import markers
 
     cfg = load_config(args.config)
-    host = args.host or cfg.leds.host
+    from .netfind import led_host
+
+    host = args.host or led_host(cfg)
     sender = DdpSender(host, cfg.leds.port)
     sender.send(markers(cfg.leds.count))
     sender.close()

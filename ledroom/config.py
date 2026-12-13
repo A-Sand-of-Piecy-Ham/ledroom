@@ -51,9 +51,13 @@ class LedConfig:
     map: path of an LED map written by `ledroom calibrate` (M11), relative to
         the working directory; when set, App takes LED positions from it
         instead of spacing them evenly along path. "" means no map.
+    mac: the controller's hardware address ("20:9b:a9:8c:c5:1c"). When set, the
+        host is looked up by it at startup (ledroom.netfind), so a new DHCP lease
+        does not lose the strip; host is then only the fallback. "" means use host.
     """
 
     host: str
+    mac: str = ""
     port: int = 4048
     count: int = 300
     path: tuple[tuple[float, float], ...] = ((0.0, 0.0), (5.0, 0.0))

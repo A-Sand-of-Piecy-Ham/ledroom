@@ -589,7 +589,9 @@ def run_service(config_path: str, replay: str | None = None) -> int:
             for s in streams.values():
                 s.start()
             sources = streams
-        sender = DdpSender(cfg.leds.host, cfg.leds.port)
+        from .netfind import led_host
+
+        sender = DdpSender(led_host(cfg), cfg.leds.port)
         from .voice import EventLog
 
         events = EventLog()
