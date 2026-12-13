@@ -389,6 +389,7 @@ class SurveyMode(Mode):
         self._load_keyframes()
         self.cams[name] = survey.Camera(name, cam.K, cam.dist)
         self.since = 0
+        self.rejected: dict[int, str] = {}
         self.report: list[str] = []
         self.busy = threading.Lock()
         self.last: survey.SurveyResult | None = None
@@ -472,6 +473,7 @@ class SurveyMode(Mode):
 
     def step(self, img, det, depth):
         room = {i: np.asarray(c, float) for i, c in det.items() if i in self.spec.markers}
+        room, self.rejected = camcal.screen_detections(room, self.intr.K, self.intr.dist)
         if len(room) >= 2 and self._novel(room):
             dep, info = (
                 plane_depths(depth, room, self.intr.K, self.intr.dist)
@@ -490,6 +492,8 @@ class SurveyMode(Mode):
         mine = sum(f.camera == self.name for f in self.frames)
         self.state = {"keyframes": mine, "keyframes_all": len(self.frames), "report": self.report}
         head = [f"survey {self.name}: {mine} keyframes, {len(room)} markers in view"]
+        if self.rejected:
+            head.append("rejected: " + ", ".join(f"{i} ({w})" for i, w in self.rejected.items()))
         return head + self.report[:1]
 
     def sizes(self):

@@ -296,6 +296,69 @@ def detect_room_markers(image: np.ndarray) -> dict[int, np.ndarray]:
     return {int(i): c.reshape(4, 2) for i, c in zip(ids.ravel(), corners, strict=True)}
 
 
+MIN_SIDE_PX = 20.0  # a marker whose shortest side is under this has corners good to no better
+MAX_VIEW_ANGLE_DEG = 70.0  # beyond this the marker is seen nearly edge-on and its pose flips
+
+
+def view_angle_deg(corners: np.ndarray, K: np.ndarray, dist: np.ndarray) -> float | None:
+    """Angle between a marker's plane normal and the ray to its centre (0 = face on)."""
+    import cv2
+
+    ok, rvec, tvec = cv2.solvePnP(
+        LOCAL_UNIT_SQUARE,
+        np.asarray(corners, np.float64).reshape(4, 2),
+        K,
+        dist,
+        flags=cv2.SOLVEPNP_IPPE_SQUARE,
+    )
+    if not ok:
+        return None
+    normal = cv2.Rodrigues(rvec)[0][:, 2]
+    ray = tvec.reshape(3) / np.linalg.norm(tvec)
+    return math.degrees(math.acos(min(1.0, abs(float(normal @ ray)))))
+
+
+LOCAL_UNIT_SQUARE = np.array([[-0.5, 0.5, 0], [0.5, 0.5, 0], [0.5, -0.5, 0], [-0.5, -0.5, 0]])
+
+
+def screen_detections(
+    detections: dict[int, np.ndarray],
+    K: np.ndarray,
+    dist: np.ndarray,
+    *,
+    min_side_px: float = MIN_SIDE_PX,
+    max_angle_deg: float = MAX_VIEW_ANGLE_DEG,
+) -> tuple[dict[int, np.ndarray], dict[int, str]]:
+    """Keep the detections fit for surveying: (kept, {id: reason it was rejected}).
+
+    Rejects a quad that is not convex (a mis-detected or folded corner order), one whose
+    shortest side is under ``min_side_px``, and one seen more than ``max_angle_deg`` from face
+    on, where the corner noise turns into a large pose error and IPPE's two solutions merge.
+    """
+    kept: dict[int, np.ndarray] = {}
+    why: dict[int, str] = {}
+    for i, c in detections.items():
+        q = np.asarray(c, float).reshape(4, 2)
+        edges = np.roll(q, -1, axis=0) - q
+        cross = (
+            edges[:, 0] * np.roll(edges, -1, axis=0)[:, 1]
+            - edges[:, 1] * np.roll(edges, -1, axis=0)[:, 0]
+        )
+        if not (np.all(cross > 0) or np.all(cross < 0)):
+            why[i] = "quad not convex"
+            continue
+        side = float(np.linalg.norm(edges, axis=1).min())
+        if side < min_side_px:
+            why[i] = f"side {side:.0f} px under {min_side_px:.0f}"
+            continue
+        ang = view_angle_deg(q, K, dist)
+        if ang is None or ang > max_angle_deg:
+            why[i] = "no pose" if ang is None else f"seen {ang:.0f} deg off face-on"
+            continue
+        kept[i] = c
+    return kept, why
+
+
 def _pose_from_rt(R: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, float, float]:
     pos = -R.T @ t.reshape(3)
     axis = R.T @ np.array([0.0, 0.0, 1.0])

@@ -406,3 +406,31 @@ def test_per_marker_size_scales_corners_survey_and_roundtrips(tmp_path):
     out.write_text(survey.markers_toml(res, spec.size_m))
     _, loaded = camcal.load_markers(out)
     assert loaded[3].size_m == 0.16 and loaded[0].size_m is None
+
+
+# --- A. detection screening -----------------------------------------------------------------
+
+
+def test_screen_detections_rejects_bowtie_tiny_and_edge_on():
+    kk = np.array([[600.0, 0, 320], [0, 600, 240], [0, 0, 1]])
+    d0 = np.zeros(5)
+
+    def quad(width, skew=0.0):  # a square seen from the front, optionally foreshortened
+        return np.array(
+            [
+                [300, 200 + skew],
+                [300 + width, 200],
+                [300 + width, 200 + width],
+                [300, 200 + width - skew],
+            ],
+            float,
+        )
+
+    good = quad(100)
+    bow = good[[0, 2, 1, 3]]
+    tiny = quad(12)
+    edge_on = np.array([[300, 200], [326, 190], [326, 290], [300, 300]], float)  # steep
+    kept, why = camcal.screen_detections({1: good, 2: bow, 3: tiny, 4: edge_on}, kk, d0)
+    assert sorted(kept) == [1]
+    assert "convex" in why[2] and "px" in why[3] and "off face-on" in why[4]
+    assert camcal.view_angle_deg(good, kk, d0) < 15

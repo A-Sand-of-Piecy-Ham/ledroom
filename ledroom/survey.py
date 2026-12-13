@@ -1371,6 +1371,7 @@ def resolve(
         if img_path is not None and img_path.exists():
             det = camcal.detect_room_markers(cv2.imread(str(img_path)))
             room = {i: c for i, c in det.items() if i in spec.markers}
+            room, _ = camcal.screen_detections(room, cam.K, cam.dist)
             if not room:
                 continue
             dep = info = None
