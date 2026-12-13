@@ -1826,6 +1826,29 @@ def format_comparison(diffs, only_a, only_b) -> list[str]:
     return lines
 
 
+def save_depth_correction(result: SurveyResult, path: Path | str) -> bool:
+    """Put the fitted depth bias in the Kinect intrinsics file as ``depth_correction``.
+
+    Writes ``{"scale", "offset_m", "scale_sigma", "offset_sigma"}``, read back by
+    ``kinect_shm.load_depth_correction``. Returns False (and writes nothing) when the solve
+    did not fit the bias or the file does not exist.
+    """
+    p = Path(path)
+    if result.depth_scale_sigma is None or not p.exists():
+        return False
+    d = json.loads(p.read_text())
+    d["depth_correction"] = {
+        "scale": result.depth_scale,
+        "offset_m": result.depth_offset_m,
+        "scale_sigma": result.depth_scale_sigma,
+        "offset_sigma": result.depth_offset_sigma,
+        "note": "true = scale * measured + offset_m, fitted by survey resolve against the "
+        "camera's marker-size scale; recalibrating drops it",
+    }
+    p.write_text(json.dumps(d, indent=2) + "\n")
+    return True
+
+
 def markers_toml(result: SurveyResult, size_m: float) -> str:
     """Text of a markers.toml (the format ``camcal.load_markers`` reads) from a result."""
     out = [
@@ -2322,6 +2345,9 @@ def main(argv: list[str] | None = None) -> int:
         dest = args.config / "markers.survey.toml"
         dest.write_text(markers_toml(result, spec.size_m))
         print(f"wrote {dest}")
+        kin = (args.intrinsics_dir or args.config / "cameras") / "kinect.json"
+        if save_depth_correction(result, kin):
+            print(f"wrote depth_correction to {kin}")
     return 0 if result is not None else 1
 
 

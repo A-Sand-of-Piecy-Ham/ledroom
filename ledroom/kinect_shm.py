@@ -126,3 +126,30 @@ class DepthReader:
         if self._map is not None:
             self._map.close()
             self._map = None
+
+
+DEFAULT_INTRINSICS = Path(__file__).resolve().parent.parent / "config" / "cameras" / "kinect.json"
+
+
+def load_depth_correction(path: str | Path = DEFAULT_INTRINSICS) -> tuple[float, float]:
+    """(scale, offset_m) so that true depth = scale * measured + offset_m.
+
+    Read from the ``depth_correction`` block that ``survey resolve --write`` puts in the
+    Kinect's intrinsics file. (1.0, 0.0) when the file or the block is missing. The block is
+    fitted against the camera's own scale (marker size and fx), and a recalibration rewrites
+    the file without it, which is right: a new fx needs a new fit.
+    """
+    import json
+
+    try:
+        d = json.loads(Path(path).read_text()).get("depth_correction") or {}
+    except (OSError, ValueError):
+        return 1.0, 0.0
+    return float(d.get("scale", 1.0)), float(d.get("offset_m", 0.0))
+
+
+def depth_to_m(depth_mm: np.ndarray, correction: tuple[float, float] = (1.0, 0.0)) -> np.ndarray:
+    """Corrected depth in metres (float32); 0 (no reading) stays 0."""
+    scale, offset = correction
+    z = depth_mm.astype(np.float32) / 1000.0
+    return np.where(depth_mm > 0, scale * z + offset, 0.0).astype(np.float32)
