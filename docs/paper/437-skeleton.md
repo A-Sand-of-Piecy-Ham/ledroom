@@ -1,0 +1,174 @@
+# CS 437 final paper: skeleton
+
+Facts, numbers and figures for each graded section. The prose is the
+author's. The course asks that any AI-written text pasted into the paper
+be marked in red, and that includes sentences copied from these bullets.
+
+Rubric: paper 100 (Motivation 20, Technical approach 25, Implementation
+25, Results 20; a Contribution section is required or the paper is not
+graded); video 60 (at most 10 min, a spoken demo); overall project 40
+(skill-building, innovation).
+
+## 0. Title and one-line summary
+
+- Working title: *ledroom: a room that sees and hears where you are*.
+- One line: a Raspberry Pi 5 listens through two 4-mic arrays (Kinect v1,
+  PS3 Eye), works out where a sound came from, and drives a 300-LED WLED
+  strip over the network, with music, locate, voice and calibration modes,
+  plus a phone dashboard.
+
+## 1. Motivation (20)
+
+Points to make, in your words:
+
+- Ambient light usually ignores the room. Commercial audio-reactive kits
+  (LedFX, Hue Sync) react to the music's spectrum only. They don't know
+  where people or sounds are, or what kind of sound it is.
+- Who it's for, from the proposal: a hearing-impaired user, who sees
+  where a sound came from and what kind it was (a clap, a voice, music);
+  and anyone who wants the ambience to follow the room.
+- Why it's IoT: sensing, edge compute on the Pi, actuation over the
+  network (DDP/UDP to an ESP32 running WLED), remote control and status
+  over HTTP, and headless operation under systemd.
+- What makes it new: the strip's own geometry is calibrated from
+  cameras (ArUco survey), so "light the LEDs nearest the sound" is a
+  measured mapping, not a hand-typed one.
+- Citations to consider: LedFX; WLED; SRP-PHAT (DiBiase 2000;
+  DiBiase, Silverman & Brandstein 2001); ArUco (Garrido-Jurado et al.
+  2014); OpenCV calibration (Zhang 2000); the Kinect v1 audio array.
+
+## 2. Technical approach (25)
+
+- **Architecture figure (F1):** redraw the data flow in
+  `docs/DESIGN.md`: mic arrays → ring buffer → features + DoA per array →
+  bearing intersection + tracker → effects → current limiter → DDP → WLED.
+  An HTTP API runs beside it. Draw it yourself; slides and figures must
+  not be AI-made for 441, and the same caution is cheap here.
+- **Audio features:** FFT bands, onset detection, spectral flatness (the
+  clap detector).
+- **Direction of arrival:** SRP-PHAT over mic pairs, searched over
+  theta from −90 to 90°, in a 300–4000 Hz band. The confidence is
+  `sharpness = P_max / (pairs × bins)`, a coherence in [0, 1]:
+  - about 0.9 at 10 dB SNR, 0.58 at 0 dB, 0.33 at −5 dB;
+  - at most about 0.06 for noise;
+  - gate at 0.15.
+  - The first definition, (max − mean)/std, could not tell a source
+    from noise (1.2–3.0 vs 1.5–2.6). That's a good "what went wrong"
+    item.
+- **Localization:** each array's bearing is turned into a world
+  bearing (`facing_deg − theta`), two rays are intersected (nearly
+  parallel rays are rejected), and a tracker smooths the result.
+- **Room and camera calibration (F2, F3):**
+  - ChArUco lens calibration per camera.
+  - A bundle-adjusted ArUco marker survey with Kinect depth priors, soft
+    wall/corner priors and chi² outlier gating.
+  - 5-fold cross-validation and a bootstrap over camera positions.
+  - Walls are fitted as lines, so the room may be off-square.
+  - LED positions come from a camera scan (`config/led_map.png`).
+- **Effects:** pure functions that return an (N, 3) frame. A software
+  7 A current cap runs on top of WLED's ABL, because 300 LEDs at full
+  white draw about 18 A on a 10 A supply.
+- **Voice / HAL:** a Vosk phrase spotter on the Pi triggers a scripted
+  HAL 9000 sequence (M13/M14).
+
+## 3. Implementation details (25)
+
+| Part | Choice | Why |
+|---|---|---|
+| Compute | Raspberry Pi 5, Debian trixie, Python 3.13, venv + systemd | Measured: only the Pi gives 4 distinct channels per array (Windows: 1 mic copied ×4; WSL+usbipd: EIO) |
+| Mics | Kinect v1 (4 ch, int32; mic_x −0.113, 0.036, 0.076, 0.113 m) and PS3 Eye (4 ch, int16; 6 cm aperture) | Cheap 4-mic arrays with USB audio |
+| Audio I/O | ALSA via sounddevice, 16 kHz, devices matched by name (card numbers move between boots) | Native rate of both arrays |
+| DSP | numpy only | Few dependencies on the Pi; tests run without hardware |
+| LED link | DDP over UDP 4048, one 900-byte packet per 300-LED frame, to WLED on an ESP32 (Gledopto) | One packet per frame; no WLED-side effects |
+| Control | stdlib HTTP API + phone dashboard | Remote status and mode control |
+| Vision | OpenCV ArUco/ChArUco; libfreenect Kinect bridge (shared memory) | Calibration and depth |
+| Voice | Vosk small-en model | Offline, runs on the Pi |
+| Tests | ~496 tests on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
+
+- Build process (counts as skill-building): a strong model wrote the
+  frame (contracts, stubs, tests); weaker models filled in milestones
+  M1–M14 against those checks; you reviewed at checkpoints.
+- Citations list: LedFX, WLED, DDP spec, OpenCV, libfreenect, Vosk,
+  sounddevice/PortAudio, numpy, SRP-PHAT papers, ArUco paper.
+
+### Divergences from the proposal
+
+| Proposal | Built | Reason (one line each, yours) |
+|---|---|---|
+| LedFX for music effects | Own Python → DDP stack | LedFX can't take per-LED position input from our model |
+| Pi Pico / Pi 4 | Pi 5 | 4-channel capture of both arrays |
+| Pretrained model picks mode (music/clap/idle/voice) | Modes from the dashboard; clap from spectral flatness; voice via Vosk; numpy classifier exists but isn't wired into the app | Time went into localization |
+| Camera LED calibration (optional) | Built: ArUco room survey + LED map | Became the base for localization |
+| Sound localization (stretch) | Built: SRP-PHAT on two arrays + intersection | Core feature now |
+| — | HAL voice sequence, phone dashboard, systemd service | Added |
+
+## 4. Results (20)
+
+Measured (the source of each number is in brackets):
+
+- Lens calibration RMS reprojection: Kinect 0.25 px, PS3 Eye 0.32 px;
+  HFOV 64.3° / 63.3° [`config/cameras/*.json` on the Pi].
+- Kinect depth noise at a flat wall [`config/depth_noise.csv`]:
+  - at ~1.1 m: temporal σ 0.4–0.9 mm, spatial RMS about a plane 4.3–5.5 mm;
+  - at ~2.3 m: temporal σ 3.3–8.7 mm, spatial RMS 11.8–12.2 mm;
+  - so the assumed 10 + 3d² mm model is conservative by about 2–3×.
+  - Two 2 m rows have a spatial RMS of 422 mm: treat them as a bad plane
+    fit and drop them or explain them.
+- Depth-to-colour registration shift: about −8 px in x, +3 px in y.
+  Only the rows with correlation peak ≥ 0.15 count.
+- Room survey (merged code, 2026-12-13):
+  - 0.50 px reprojection;
+  - fitted corner angles 88.7 / 91.6 / 91.2 / 88.5° (the room isn't
+    square);
+  - room size MAX_X 3.835 m ± 8.5 cm, MAX_Y 4.475 m ± 1.6 cm.
+  - Unresolved conflicts to report honestly: id 15 (y +5.5 cm), id 3
+    (z +4.7 cm), id 2 (y −3.2 cm), id 19 never seen.
+- DoA synthetic results: the coherence values in section 2; an
+  11° error at ±75° on the Eye for a narrow-band source (the PHAT
+  whitening lesson).
+
+Still to measure (each about 10 min; pick 1–2):
+
+- **DoA on hardware:** clap at 5 known bearings (−60, −30, 0, 30, 60°)
+  per array, 5 claps each, and report the mean absolute error and
+  sharpness. Run `ledroom doa` on the Pi and read the bearing.
+- **Localization:** stand at 3 surveyed spots and report the
+  position-fix error in cm.
+- **Latency:** clap to LED change, filmed at 60 fps (frames ÷ 60).
+
+What went wrong / lessons (pick what you want to say):
+
+- Windows/WSL couldn't capture multichannel audio, so the system moved
+  to the Pi.
+- The first confidence measure couldn't separate noise from a source.
+- A Tailscale CGNAT rule dropped LAN replies, so WLED is configured from
+  the PC.
+- ArUco marker conflicts: needing to re-film some markers; the tape-ruler
+  limits.
+- Voice was built but not wired into the default run until late.
+
+## 5. Contribution
+
+Solo (Max Wanger). Say which parts are your own and which are open
+source (WLED firmware, OpenCV, Vosk, libfreenect), and how AI coding
+agents were used (they wrote code against tests you specified and
+reviewed). The course asks for openness about original contribution.
+
+## Video (≤ 10 min, spoken, 60 pts): shot list
+
+1. 0:00–0:45: the room, the hung strip, the two arrays and the Pi.
+   One sentence on what it does.
+2. 0:45–2:00: architecture figure F1, talked through.
+3. 2:00–4:00: **music mode** with a song playing, then **clap**, showing
+   the flash.
+4. 4:00–5:30: **locate mode**: walk the room clapping or talking; the
+   lit segment follows. Show the phone dashboard's bearing and position
+   at the same time.
+5. 5:30–6:30: the phone dashboard: switching modes, status.
+6. 6:30–7:30: voice trigger → HAL sequence (if wired by then).
+7. 7:30–8:45: calibration: a marker photo, the survey output, the LED
+   map image, and the measured numbers on one slide.
+8. 8:45–9:45: what went wrong and the lessons; close.
+
+Record the demo segments first. They need the room and they fail in
+interesting ways.
