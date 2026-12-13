@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>ledroom panel</title>
+<!--
+  Wall panel for the 3.5" 480x320 touchscreen on the Pi (M16). Chromium shows it
+  full-screen in kiosk mode (scripts/touch-kiosk). It is one more client of the same
+  HTTP API as the phone dashboard: GET /api/config for the modes, POST /api/mode to
+  switch, POST /api/hal for the HAL sequence, GET /api/status to light the active tile.
+  Tiles are sized for a resistive panel: at least ~70 px tall, no hover, no drag.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; overflow: hidden;
+               font: 600 18px system-ui, sans-serif; cursor: none;
+               user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  #bar { display: flex; justify-content: space-between; align-items: center;
+         height: 28px; padding: 0 8px; font-size: 14px; color: #aaa; }
+  #bar b { color: #fff; }
+  #err { color: #f66; }
+  #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+          padding: 4px; height: calc(100% - 36px); box-sizing: border-box; }
+  #grid button { border: 0; border-radius: 8px; background: #1c1c1c; color: #eee;
+                 font: inherit; display: flex; flex-direction: column;
+                 align-items: center; justify-content: center; gap: 2px; padding: 0; }
+  #grid button span { font-size: 26px; line-height: 1; }
+  #grid button.on { background: #2a6df4; }
+  #grid button.hal { background: #5a0b0b; }
+  #grid button:active { filter: brightness(1.6); }
+</style>
+</head>
+<body>
+<div id="bar"><span>mode <b id="mode">-</b></span><span id="err"></span><span id="fps"></span></div>
+<div id="grid"></div>
+<script>
+// Label and icon per mode; a mode missing here still gets a tile with its own name.
+const LABELS = {
+  music: ["♫", "Music"], locate: ["◎", "Locate"], both: ["♫◎", "Both"],
+  markers: ["▦", "Markers"], off: ["⏻", "Off"], rainbow: ["🌈", "Rainbow"],
+  chase: ["➜", "Chase"], vu: ["▮▮", "VU"], hue: ["◐", "Hue"], hal: ["●", "HAL"],
+  pong: ["⚪", "Pong"], wave: ["≈", "Wave"], bloom: ["✺", "Bloom"],
+};
+const $ = (id) => document.getElementById(id);
+
+function tile(icon, text, onTap, cls) {
+  const b = document.createElement("button");
+  const i = document.createElement("span");
+  i.textContent = icon;
+  b.append(i, text);
+  if (cls) b.className = cls;
+  // pointerup, not click: a resistive panel's press often wobbles, which can cancel a click.
+  b.addEventListener("pointerup", onTap);
+  return b;
+}
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : "{}",
+  });
+  $("err").textContent = res.ok ? "" : (await res.json()).error;
+  poll();
+}
+
+async function load() {
+  const cfg = await (await fetch("/api/config", { cache: "no-store" })).json();
+  const grid = $("grid");
+  for (const m of cfg.modes) {
+    const [icon, text] = LABELS[m] ?? ["•", m];
+    const b = tile(icon, text, () => post("/api/mode", { mode: m }));
+    b.dataset.mode = m;
+    grid.appendChild(b);
+  }
+  // The HAL sequence is a one-shot trigger, not a mode: a 404 means the app runs without it.
+  grid.appendChild(tile("☉", "HAL 9000", () => post("/api/hal"), "hal"));
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch("/api/status", { cache: "no-store" })).json();
+    $("mode").textContent = s.mode;
+    $("fps").textContent = `${s.fps.toFixed(0)} fps`;
+    for (const b of document.querySelectorAll("#grid button[data-mode]")) {
+      b.classList.toggle("on", b.dataset.mode === s.mode);
+    }
+  } catch (e) {
+    $("err").textContent = "no connection";
+  }
+}
+
+// Retry until the service is up: at boot Chromium can start before ledroom does.
+(async function start() {
+  try {
+    await load();
+    poll();
+    setInterval(poll, 500);
+  } catch (e) {
+    $("err").textContent = "waiting for ledroom…";
+    setTimeout(start, 2000);
+  }
+})();
+</script>
+</body>
+</html>

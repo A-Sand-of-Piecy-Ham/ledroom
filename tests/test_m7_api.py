@@ -130,6 +130,15 @@ def test_root_serves_the_dashboard_html(server):
     assert "<html" in text.lower() and "/api/status" in text and "/api/mode" in text
 
 
+def test_touch_serves_the_wall_panel_html(server):
+    """M16: the kiosk page uses the same API as the dashboard and nothing else."""
+    code, ctype, body = fetch(server.base + "/touch", raw=True)
+    text = body.decode("utf-8")
+    assert code == 200 and ctype.startswith("text/html")
+    for route in ("/api/config", "/api/status", "/api/mode", "/api/hal"):
+        assert route in text
+
+
 def test_port_zero_picks_a_free_port_each_time(server, cfg):
     other = make_server("127.0.0.1", 0, cfg, State, lambda m: None)
     try:

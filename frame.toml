@@ -266,3 +266,14 @@ what = "Checkpoint D: the owner plays Pong with the Kinect and triggers HAL by v
 needs = ["M12", "M13", "M14", "M15"]
 tier = "T1"
 status = ""
+
+[[milestone]]
+id = "M16"
+what = "Touchscreen wall panel: GET /touch page and the Chromium kiosk launcher"
+needs = ["M7"]
+tier = "T1"   # built in the owner's session on 2026-12-13, outside the loop, for the 437 deadline
+effort = "low"
+value = 2
+estimate = "40k, 15 calls"
+test = ["uv run pytest -q --tb=short tests/test_m7_api.py"]
+status = ""

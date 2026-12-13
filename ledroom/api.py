@@ -4,6 +4,7 @@ Standard library only (http.server), so the Pi needs nothing extra.
 
 Routes:
     GET  /             ledroom/static/index.html (the dashboard)
+    GET  /touch        ledroom/static/touch.html (M16: the 480x320 wall panel)
     GET  /api/status   State.to_dict() as JSON
     GET  /api/config   {"modes": [...], "arrays": [{name, position, facing_deg}],
                         "leds": {"count", "path"}}  (for drawing the room)
@@ -52,6 +53,7 @@ def make_server(
     The caller runs serve_forever() in a thread and shutdown() to stop.
     """
     index = (_STATIC_DIR / "index.html").read_bytes()
+    touch = (_STATIC_DIR / "touch.html").read_bytes()
     config_doc = {
         "modes": list(MODES),
         "arrays": [
@@ -66,6 +68,8 @@ def make_server(
             path = urlsplit(self.path).path
             if path == "/":
                 self._send(200, "text/html; charset=utf-8", index)
+            elif path == "/touch":
+                self._send(200, "text/html; charset=utf-8", touch)
             elif path == "/api/status":
                 self._json(200, get_state().to_dict())
             elif path == "/api/config":
