@@ -81,9 +81,9 @@ def test_render_off_is_black_and_markers_is_the_pattern(led_xy):
 def test_render_music_is_spectrum_plus_flash(led_xy):
     n = len(led_xy)
     assert np.array_equal(
-        render("music", 0.0, LEVELS, 0.0, None, led_xy), effects.spectrum(LEVELS, n)
+        render("music", 0.0, LEVELS, 0.0, None, led_xy), effects.spectrum_smooth(LEVELS, n)
     )
-    want = effects.flash(effects.spectrum(LEVELS, n), 0.5)
+    want = effects.flash(effects.spectrum_smooth(LEVELS, n), 0.5)
     assert np.array_equal(render("music", 0.0, LEVELS, 0.5, None, led_xy), want)
 
 
@@ -179,7 +179,7 @@ def test_locates_a_talker_from_both_arrays(cfg):
     assert last.position is not None
     assert np.linalg.norm(np.array(last.position) - SRC) < 0.5
     assert set(last.sharpness) == {"kinect", "eye"}
-    assert len(last.levels) == len(cfg.audio.band_edges_hz) - 1
+    assert len(last.levels) == len(cfg.audio.music_edges()) - 1
     assert app.state is last or app.state.position == last.position
 
 

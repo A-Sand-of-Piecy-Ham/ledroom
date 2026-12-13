@@ -10,6 +10,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 DTYPES = ("int16", "int32")
 
 
@@ -96,8 +98,37 @@ class AudioConfig:
     gate_attack_s: float = 0.03
     gate_release_s: float = 0.15
     gate_bg_smooth_s: float = 0.5
-    # An onset whose block is at least this flat is a clap: the music bars hold ~120 ms.
-    clap_flatness: float = 0.35
+    # An onset whose block is at least this flat is a clap: the white flash fires and the
+    # music bars hold ~120 ms. Other onsets (beats, speech) do nothing. 0.45, not 0.35: on
+    # 2026-12-13 an idle room read flatness_peak 0.32-0.37 on the Pi, so 0.35 passed room
+    # noise; white noise reads 0.51-0.63 per block (log.jsonl). unverified: a real clap's
+    # value; read flatness_peak on the status page after one and set this under it.
+    clap_flatness: float = 0.45
+    # OnsetDetector threshold: flux must exceed this times its recent median. Was 2.0.
+    onset_threshold: float = 3.0
+    # > 0: the music bars use this many mel-spaced bands between the first and last of
+    # band_edges_hz (music_edges), so the strip reads as a continuous frequency axis.
+    # 0: band_edges_hz as given.
+    music_bands: int = 40
+
+    def music_edges(self) -> tuple[float, ...]:
+        """Band edges the music bars use, Hz, ascending.
+
+        music_bands > 0: music_bands + 1 edges evenly spaced on the mel scale
+        (m = 2595 log10(1 + f / 700)) from band_edges_hz[0] to band_edges_hz[-1].
+        Mel bands are about constant width below ~700 Hz and logarithmic above, so
+        the lowest bands still span several FFT bins (about 45 Hz at 40 bands from
+        80 Hz, against 15.6 Hz bins at 1024 samples and 16 kHz).
+        """
+        if self.music_bands <= 0:
+            return self.band_edges_hz
+        lo, hi = self.band_edges_hz[0], self.band_edges_hz[-1]
+        m = np.linspace(
+            2595 * np.log10(1 + lo / 700), 2595 * np.log10(1 + hi / 700), self.music_bands + 1
+        )
+        f = 700 * (10 ** (m / 2595) - 1)
+        f[0], f[-1] = lo, hi  # exact ends despite rounding
+        return tuple(float(x) for x in f)
 
 
 @dataclass(frozen=True)

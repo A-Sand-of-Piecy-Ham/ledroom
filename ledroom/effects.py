@@ -47,6 +47,27 @@ def spectrum(levels, count: int) -> np.ndarray:
     return out
 
 
+def spectrum_smooth(levels, count: int) -> np.ndarray:
+    """Music bars on a continuous frequency axis (the music and both modes).
+
+    levels: (B,) floats 0..1 (clipped), lowest band first, LED 0 first. Band b's
+    level sits at LED (b + 0.5) * count / B - 0.5, the centre of its segment in
+    `spectrum`; each LED takes the linear interpolation of its two nearest centres,
+    and LEDs outside the first or last centre take that band's level. Hue runs
+    continuously from 0 (red) at LED 0 to 0.75 (violet) at the last LED; saturation
+    1; value the interpolated level. B = 0 gives all dark.
+    """
+    lv = np.clip(np.asarray(levels, dtype=float), 0.0, 1.0)
+    bands = lv.shape[0]
+    if bands == 0 or count == 0:
+        return np.zeros((count, 3), np.uint8)
+    x = np.arange(count, dtype=float)
+    centres = (np.arange(bands) + 0.5) * count / bands - 0.5
+    value = np.interp(x, centres, lv)
+    hue = x / max(count - 1, 1) * 0.75
+    return hsv_to_rgb(hue, 1.0, value)
+
+
 def spotlight(led_xy: np.ndarray, target_xy, width_m: float, color, background) -> np.ndarray:
     """Light the LEDs nearest a room point.
 

@@ -195,12 +195,13 @@ class App:
         self._lock = threading.Lock()
         self._mode = "music"
         self.set_mode(cfg.service.mode)
-        bands = len(cfg.audio.band_edges_hz) - 1
         a = cfg.audio
+        self._edges = a.music_edges()
+        bands = len(self._edges) - 1
         self._gate = features.NoiseGate(
             bands,
             a.rate,
-            a.band_edges_hz,
+            self._edges,
             margin_db=a.gate_margin_db,
             min_span_db=a.gate_min_span_db,
             bg_rise_db_per_s=a.gate_bg_rise_db_per_s,
@@ -210,7 +211,7 @@ class App:
             release_s=a.gate_release_s,
             bg_smooth_s=a.gate_bg_smooth_s,
         )
-        self._onsets = features.OnsetDetector(cfg.audio.rate)
+        self._onsets = features.OnsetDetector(cfg.audio.rate, threshold=a.onset_threshold)
         self._peaks = peaks.PeakDetector(cfg.audio.rate, cfg.audio.block)
         self._flat_hist: deque[tuple[float, float]] = deque()  # (t, block flatness), last 2 s
         self._hold_until = -np.inf  # music bars frozen at _held_levels until this t (clap)
@@ -265,7 +266,7 @@ class App:
         # Music features and the voice gate, from the first array's channel 0.
         first = next(iter(self.sources.values()))
         block = first.latest(cfg.audio.block)[:, 0]
-        band_db = features.band_levels(block, cfg.audio.rate, cfg.audio.band_edges_hz)
+        band_db = features.band_levels(block, cfg.audio.rate, self._edges)
         levels = self._gate.update(block, band_db, dt)
         found = self._peaks.update(block, dt)
         flat = float(self._gate.flatness)
@@ -277,12 +278,14 @@ class App:
         strength, fired = self._onsets.update(block, t)
         if not self._gate.onset_ok(block_db, floor_db):
             strength, fired = 0.0, False
-        if fired:
+        # Only a clap-like onset (a broadband transient) flashes; it also holds the bars,
+        # so a clap is not drawn as a burst on every band. Beats and speech show in the
+        # bars alone (owner 2026-12-13: the flash fired on everything).
+        if fired and flat >= cfg.audio.clap_flatness:
             self._last_onset_t = t
             self._flash_strength = strength
-            if flat >= cfg.audio.clap_flatness:  # broadband transient: blink only, bars stay put
-                self._hold_until = t + _CLAP_HOLD_S
-                self._held_levels = self._prev_levels.copy()
+            self._hold_until = t + _CLAP_HOLD_S
+            self._held_levels = self._prev_levels.copy()
         if t < self._hold_until:
             levels = self._held_levels
         self._prev_levels = np.asarray(levels, dtype=float)
@@ -692,13 +695,13 @@ def render(
     """
     n = len(led_xy)
     if mode == "music":
-        return effects.flash(effects.spectrum(levels, n), onset_strength)
+        return effects.flash(effects.spectrum_smooth(levels, n), onset_strength)
     if mode == "locate":
         if position is None:
             return effects.breathe(n, t, _IDLE_COLOR)
         return effects.spotlight(led_xy, position, _SPOT_WIDTH_M, _SPOT_COLOR, _SPOT_BACKGROUND)
     if mode == "both":
-        base = np.round(effects.spectrum(levels, n) * _BOTH_SPECTRUM_SCALE).astype(np.uint16)
+        base = np.round(effects.spectrum_smooth(levels, n) * _BOTH_SPECTRUM_SCALE).astype(np.uint16)
         if position is not None:
             spot = effects.spotlight(led_xy, position, _SPOT_WIDTH_M, _SPOT_COLOR, (0, 0, 0))
             base = np.minimum(base + spot, 255)
