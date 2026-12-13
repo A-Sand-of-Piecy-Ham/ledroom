@@ -82,7 +82,7 @@ edge. Use at least two markers visible at once, spread apart: one marker gives a
 Tape the ChArUco print to something flat. Hold it in front of the camera at different
 distances and tilts:
 
-    python3 -m ledroom.camcal intrinsics --device /dev/video8 --name kinect
+    python3 -m ledroom.camcal intrinsics --device /dev/video41 --name kinect
     python3 -m ledroom.camcal intrinsics --device /dev/video9 --name eye
 
 Fit guards (added after degenerate fits on the Pi: PS3 Eye fx 982 = 36 deg, k3 -12; Kinect
@@ -100,7 +100,7 @@ under about 0.5 px. Offline: `--image a.png b.png ...`.
 
 ## 4. Pose, after each move of a camera
 
-    python3 -m ledroom.camcal pose --device /dev/video8 --name kinect --once
+    python3 -m ledroom.camcal pose --device /dev/video41 --name kinect --once
 
 Prints position (x, y, z), yaw, pitch, mean reprojection error in px, the marker ids used, and
 the `position` and `facing_deg` to put into `config/room.toml` (the camera's optical axis is
