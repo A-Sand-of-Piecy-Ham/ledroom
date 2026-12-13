@@ -63,5 +63,5 @@ ax[0].imshow(spec, aspect="auto", cmap="magma", vmin=spec.max() - 60, vmax=spec.
              extent=[0, spec.shape[1], dur, 0])
 ax[0].set_title("band levels dB (input)"); ax[0].set_xlabel("band"); ax[0].set_ylabel("s")
 ax[1].imshow(img, aspect="auto", extent=[0, 300, dur, 0])
-ax[1].set_title(f'strip {kw} gamma={gamma} rel={rel}'); ax[1].set_xlabel("LED")
+ax[1].set_title(f"strip: {gk['range_db']:g} dB range, brightness = level^{gamma:g}  ({start:g}-{start + dur:g} s)"); ax[1].set_xlabel("LED")
 fig.tight_layout(); fig.savefig(out, dpi=70)

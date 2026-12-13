@@ -27,7 +27,8 @@ Points to make, in your words:
   where people or sounds are, or what kind of sound it is.
 - Who it's for, from the proposal: a hearing-impaired user, who sees
   where a sound came from and what kind it was (a clap, a voice, music);
-  built so far: claps (flatness heuristic) and voice commands; the
+  built so far: claps (flatness heuristic) and one voice trigger phrase
+  ("claude disable lights", `voice.py`); the
   classifier that tells the kinds apart is not wired in (§ divergences);
   and anyone who wants the ambience to follow the room.
 - Why it's IoT: sensing, edge compute on the Pi, actuation over the
@@ -64,14 +65,19 @@ Points to make, in your words:
     noise floor, but its full scale may sit at most 12 dB below the loudest
     bar's. Without that cap an overtone 30 dB under its note lit at full
     brightness (pure-sine test: 1.00), so every note also lit the octaves
-    above it; with it the overtone reads 0.4 [tests/test_band_cap.py].
+    above it; with it the overtone reads 0.4 at the test's 30 dB range
+    [tests/test_band_cap.py], and is dark at the live 12 dB range.
   - Range and gamma, tested on a recording (Musopen, *In the Hall of the
     Mountain King*, public domain, 100–130 s rendered offline through the
     same pipeline): at 30 dB and linear brightness 79% of LEDs sat above
     half at all times, a near-static rainbow; at 12 dB and level² 18% do,
     and single notes and the rhythm show as separate blobs. Mean lit 0.68
-    → 0.23. unverified: through the speaker, room and mic. Before/after
-    images: worth a figure.
+    → 0.23. unverified: through the speaker, room and mic. Figures
+    [fig-music-before.png](fig-music-before.png) (30 dB, linear) and
+    [fig-music-after.png](fig-music-after.png) (12 dB, level²), each the
+    input band levels beside the strip over time, from
+    `uv run --with matplotlib --with soundfile python docs/paper/render_music.py
+    IN.wav OUT.png 100 30 [range_db=30 gamma=1]` on a 16 kHz mono WAV.
   - Clap = onset (spectral flux > 3× its running median) whose block has
     flatness ≥ 0.45. An idle room on the Pi peaks at 0.32–0.37, which sat
     above the first cutoff (0.35) and flashed on every beat. unverified: a
@@ -167,7 +173,8 @@ Measured (the source of each number is in brackets):
 
 - Real-time budget on the Pi 5 [live `/api/status`, 5 samples over 10 s;
   `App.step` timed over 200 frames per mode with simulated talker audio,
-  2026-12-13]:
+  2026-12-13, before the 12 dB / gamma change, which adds one numpy power
+  per frame; re-run on the Pi to be exact]:
   - the service holds 40.0 fps (target 40, i.e. 25 ms per frame);
   - compute per frame, median / p95 / max in ms: music 4.8 / 14.6 / 17.9,
     locate 3.5 / 7.3 / 9.3, both 4.5 / 10.2 / 12.3, wave 3.4 / 8.8 / 13.8;
