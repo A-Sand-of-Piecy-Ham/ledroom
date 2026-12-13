@@ -394,6 +394,8 @@ class SurveyMode(Mode):
         self.rejected: dict[int, str] = {}
         self.gate = survey.StillGate()
         self.report: list[str] = []
+        self.spec_lines: list[str] = []  # the spec check block at the top of self.report
+        self.conflicts: list[survey.SpecConflict] = []
         self.busy = threading.Lock()
         self.last: survey.SurveyResult | None = None
 
@@ -529,13 +531,19 @@ class SurveyMode(Mode):
                 self.since = 0
                 threading.Thread(target=self._solve, daemon=True).start()
         mine = sum(f.camera == self.name for f in self.frames)
-        self.state = {"keyframes": mine, "keyframes_all": len(self.frames), "report": self.report}
+        self.state = {
+            "keyframes": mine,
+            "keyframes_all": len(self.frames),
+            "spec_conflicts": [c.line().strip() for c in self.conflicts],
+            "report": self.report,
+        }
         head = [f"survey {self.name}: {mine} keyframes, {len(room)} markers in view"]
         if self.rejected:
             head.append("rejected: " + ", ".join(f"{i} ({w})" for i, w in self.rejected.items()))
         if self.last is not None:  # live coverage: which markers still need views
             head += survey.format_coverage(survey.coverage(self.last), full=False)
-        return head + self.report[:1]
+        head += self.spec_lines[:1] + [c.line().strip() for c in self.conflicts[:3]]
+        return head + self.report[len(self.spec_lines) :][:1]
 
     def sizes(self):
         return {i: self.spec.side(i) for i in self.spec.markers} | {
@@ -545,11 +553,20 @@ class SurveyMode(Mode):
     def _solve(self, final: bool = False):
         try:
             frames = list(self.frames)
-            self.last = survey.solve_survey(
-                self.spec, self.cams, frames, depth_bias=True, soft=True, outlier_rounds=3,
+            kw = dict(
+                depth_bias=True, soft=True,
                 refine_intrinsics=self.args.refine_intrinsics, register=self.args.register,
-            )
-            self.report = survey.format_report(self.last)
+            )  # fmt: skip
+            self.last = survey.solve_survey(self.spec, self.cams, frames, outlier_rounds=3, **kw)
+            try:  # a periodic solve checks cheaply; the final one releases more coordinates
+                self.conflicts = survey.check_spec(
+                    self.spec, self.cams, frames, self.last,
+                    refits=6 if final else 2, include_unseen=final, **kw,
+                )  # fmt: skip
+                self.spec_lines = survey.format_spec_check(self.conflicts)
+            except Exception as e:  # the spec check must not cost the solve its report
+                self.conflicts, self.spec_lines = [], [f"spec check failed: {e}"]
+            self.report = self.spec_lines + survey.format_report(self.last)
             if final and getattr(self.args, "cv", 0):
                 k = min(self.args.cv, len(frames))
                 cv = survey.cross_validate(

@@ -35,6 +35,20 @@ are solved. Code: `ledroom/survey.py`, tool: `scripts/camera-live`.
 5. **Survey with the PS3 Eye.** `scripts/camera-live --camera ps3eye --mode survey --write`.
    It adds its frames to `config/survey_frames.json` (the Kinect's are kept), so the solution
    uses both cameras. Aim for views that connect marker groups the Kinect saw apart.
+
+   **Spec check.** After each solve the survey also asks whether something you gave in
+   `config/survey.toml` looks impossible, so that you fix the file and do not trust a bent
+   solution. A `SPEC CONFLICTS` block tops the report (and the overlay and `/state.json`;
+   `spec check: no conflicts` otherwise). It lists, with marker id, what you gave, what the
+   data say and the difference: a given or shared coordinate whose free fit differs by over
+   3 sigma and 3 cm (found by releasing the most suspect ones and solving again, so the final
+   solve and `ledroom.survey resolve` check six, a periodic solve two); a wall yaw that another
+   right-angle yaw fits much better (rms down by a quarter); a floor or ceiling marker whose
+   normal is over 15 deg off vertical; MAX_X, MAX_Y or H under 1 m, a marker outside the room's
+   height or two closer than their size; a marker never seen (final solve only); a marker with
+   over half its observations gated out. A wrong given value bends its neighbours, so the
+   list can include a marker next to the real culprit: fix the largest conflict first, solve
+   again. Code: `survey.check_spec`.
 6. **Check and install.** `uv run --with matplotlib scripts/room-plan plan.png` draws markers
    with uncertainty ellipses, the walls, both cameras and the mic arrays. Look at it, then
    `cp config/markers.survey.toml config/markers.toml`.
