@@ -43,7 +43,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ledroom import camcal, survey  # noqa: E402
+from ledroom import camcal, survey, trackerr  # noqa: E402
 
 PORT = 8438
 STATUS_URL = "http://localhost:8437/api/status"
@@ -581,6 +581,18 @@ class PoseMode(Mode):
             print(f"wrote {out}")
 
 
+def _room_temperature(config: Path) -> float | None:
+    """Optional top-level ``temperature_c`` in <config>/room.toml (speed of sound), else None."""
+    import tomllib
+
+    try:
+        with open(Path(config) / "room.toml", "rb") as f:
+            v = tomllib.load(f).get("temperature_c")
+    except (OSError, ValueError):
+        return None
+    return float(v) if isinstance(v, (int, float)) else None
+
+
 class TrackMode(Mode):
     def __init__(self, args, cam, name):
         super().__init__(args, cam, name)
@@ -594,6 +606,8 @@ class TrackMode(Mode):
         self.writer = None
         self.fh = None
         self.cols: list[str] = []
+        self.static = trackerr.StaticNoise()
+        self.temp_c = args.temp_c if args.temp_c is not None else _room_temperature(args.config)
 
     def sizes(self):
         return {i: self.size_m for i in self.markers} | {i: self.tag_m for i in SOURCE_IDS}
@@ -610,9 +624,14 @@ class TrackMode(Mode):
         return self.status
 
     def step(self, img, det, depth):
-        pose = self.saved
+        frame_t = time.time()  # the capture time is not on the frame; this is when it was read
+        pose, src, cov6 = self.saved, "saved", None
         try:
             pose = camcal.solve_pose(det, self.markers, self.size_m, self.intr.K, self.intr.dist)
+            src = "markers"
+            cov6 = trackerr.camera_covariance(
+                pose, self.markers, self.size_m, self.intr.K, self.intr.dist, self.args.px_sigma
+            )
         except ValueError:
             pass
         if pose is None:
@@ -620,6 +639,7 @@ class TrackMode(Mode):
             return ["track: no camera pose (show a room marker or run pose --write)"]
         R = camcal.camera_rotation(pose.yaw_deg, pose.pitch_deg)
         pos = np.asarray(pose.position)
+        cam_sig = trackerr.camera_sigmas(pose, cov6) if cov6 is not None else None
         found, lines = {}, []
         for i, c in det.items():
             if i not in SOURCE_IDS:
@@ -628,29 +648,67 @@ class TrackMode(Mode):
             if tp is None:
                 continue
             p = pos + R.T @ tp[1]
-            found[i] = p
-            lines.append(f"tag {i}: {p[0]:.2f} {p[1]:.2f} {p[2]:.2f} m")
+            sig = None  # a saved pose has no covariance, so the tag has no error bar either
+            if cov6 is not None:
+                sig = trackerr.tag_sigma(
+                    pose, cov6, tp[1], float(self.intr.K[0, 0]), self.tag_m, self.args.px_sigma
+                )
+            found[i] = (p, sig, self.static.add(i, frame_t, p))
+            lines.append(
+                f"tag {i}: {p[0]:.2f} {p[1]:.2f} {p[2]:.2f} m"
+                + (f" +-{sig[0] * 100:.0f}/{sig[1] * 100:.0f}/{sig[2] * 100:.0f} cm" if sig is not None else "")
+            )
         st = self._poll()
-        self.state = {"tags": {str(i): p.tolist() for i, p in found.items()}, "status": st}
+        self.state = {
+            "tags": {str(i): v[0].tolist() for i, v in found.items()},
+            "sigma": {str(i): v[1].tolist() for i, v in found.items() if v[1] is not None},
+            "status": st,
+        }
         if found and self.args.log:
-            self._log(found, st)
-        return [f"track {self.name}: camera at {pos[0]:.2f} {pos[1]:.2f} {pos[2]:.2f}"] + lines
+            self._log(found, st, frame_t, src, cam_sig)
+        return [f"track {self.name}: camera at {pos[0]:.2f} {pos[1]:.2f} {pos[2]:.2f} ({src})"] + lines
 
-    def _log(self, found, st):
+    def _header(self) -> list[str]:
+        return [
+            "t", "frame_t", "status_t", "tag", "x", "y", "z", "sx", "sy", "sz",
+            "cam_sx", "cam_sy", "cam_sz", "cam_yaw_s", "cam_pitch_s", "pose_src",
+            "static_sx", "static_sy", "static_sz", "temp_c",
+            *self.cols, "svc_x", "svc_y", "sharpness",
+        ]  # fmt: skip
+
+    def _log(self, found, st, frame_t, src, cam_sig):
         bear = (st or {}).get("bearings") or {}
         if self.writer is None:
             self.cols = [f"bearing_{k}" for k in sorted(bear)]
-            new = not Path(self.args.log).exists()
-            self.fh = open(self.args.log, "a", newline="")
+            log = Path(self.args.log)
+            if log.exists() and log.stat().st_size:
+                old = log.read_text().splitlines()[0].split(",")
+                if old[: len(self._header())] != self._header():
+                    sys.exit(
+                        f"{log} has a different header (an older format or other bearings): "
+                        "use a new file"
+                    )
+                new = False
+            else:
+                new = True
+            self.fh = open(log, "a", newline="")
             self.writer = csv.writer(self.fh)
             if new:
-                self.writer.writerow(
-                    ["t", "tag", "x", "y", "z", *self.cols, "svc_x", "svc_y", "sharpness"]
-                )
+                self.writer.writerow(self._header())
+
+        def fmt(v, n=4):
+            return "" if v is None else f"{v:.{n}f}"
+
+        cs = cam_sig or {}
         sp = (st or {}).get("position") or [None, None]
-        for i, p in found.items():
+        for i, (p, sig, stat) in found.items():
             self.writer.writerow(
-                [f"{time.time():.3f}", i, *(f"{v:.3f}" for v in p),
+                [f"{time.time():.3f}", f"{frame_t:.3f}", f"{self.status_t:.3f}" if st else "", i,
+                 *(f"{v:.3f}" for v in p),
+                 *(fmt(None if sig is None else sig[k]) for k in range(3)),
+                 *(fmt(cs.get(k)) for k in ("x", "y", "z", "yaw_deg", "pitch_deg")), src,
+                 *(fmt(None if stat is None else stat[k]) for k in range(3)),
+                 "" if self.temp_c is None else self.temp_c,
                  *(bear.get(c.removeprefix("bearing_")) for c in self.cols), sp[0], sp[1],
                  json.dumps((st or {}).get("sharpness"))]
             )  # fmt: skip
@@ -687,6 +745,8 @@ def main(argv=None) -> int:
     ap.add_argument("--keyframes", help="default: <config>/survey_frames.json")
     ap.add_argument("--every", type=int, default=3, help="survey: re-solve every N keyframes")
     ap.add_argument("--cv", type=int, default=0, metavar="K", help="survey: K-fold at the end")
+    ap.add_argument("--temp-c", type=float, help="track: room temperature for the CSV")
+    ap.add_argument("--px-sigma", type=float, default=trackerr.PX_SIGMA, help="track: corner noise")
     ap.add_argument("--array", help="pose: array name to print in the room.toml snippet")
     ap.add_argument("--status-url", default=STATUS_URL)
     ap.add_argument("--no-status", action="store_true")

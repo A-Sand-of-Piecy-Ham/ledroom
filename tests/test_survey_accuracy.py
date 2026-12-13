@@ -296,3 +296,87 @@ def test_survey_compare_script(tmp_path, capsys):
     b.write_text(survey.markers_toml(res, spec.size_m))
     assert sc.main([str(a), str(b)]) == 0
     assert "max 3.0 cm" in capsys.readouterr().out
+
+
+# --- 7. track error bars --------------------------------------------------------------------
+
+
+def _pose_scene():
+    from ledroom import trackerr
+
+    markers = {i: m for i, m in ts.TRUTH.items() if i in (0, 1, 2, 3, 4, 5)}
+    kk = np.array([[600.0, 0, 320], [0, 600, 240], [0, 0, 1]])
+    pose0 = camcal.Pose((2.0, 1.2, 1.3), 90.0, 5.0, 0.0, tuple(markers))
+    R = camcal.camera_rotation(90.0, 5.0)
+    t = -R @ np.array(pose0.position)
+    rvec = cv2.Rodrigues(R)[0]
+    clean = {}
+    for i, m in markers.items():
+        w = camcal.marker_corners_world(m, ts.SIZE)
+        clean[i] = cv2.projectPoints(w, rvec, t, kk, np.zeros(5))[0].reshape(-1, 2)
+    return trackerr, markers, kk, pose0, clean
+
+
+def test_camera_sigma_matches_monte_carlo():
+    trackerr, markers, kk, pose0, clean = _pose_scene()
+    cov = trackerr.camera_covariance(pose0, markers, ts.SIZE, kk, np.zeros(5), 0.5)
+    sig = trackerr.camera_sigmas(pose0, cov)
+    rng = np.random.default_rng(0)
+    pos = []
+    for _ in range(150):
+        det = {i: c + rng.normal(0, 0.5, c.shape) for i, c in clean.items()}
+        try:
+            p = camcal.solve_pose(det, markers, ts.SIZE, kk, np.zeros(5))
+        except ValueError:
+            continue
+        pos.append(p.position)
+    if len(pos) < 100:
+        pytest.skip("synthetic markers not all in view")
+    mc = np.std(np.array(pos), axis=0)
+    assert np.allclose([sig["x"], sig["y"], sig["z"]], mc, rtol=0.5), (sig, mc)
+
+
+def test_tag_sigma_grows_with_range_and_has_camera_part():
+    trackerr, markers, kk, pose0, _ = _pose_scene()
+    cov = trackerr.camera_covariance(pose0, markers, ts.SIZE, kk, np.zeros(5), 0.5)
+    near = trackerr.tag_sigma(pose0, cov, np.array([0.0, 0.0, 1.0]), 600.0, 0.1, 0.5)
+    far = trackerr.tag_sigma(pose0, cov, np.array([0.0, 0.0, 3.0]), 600.0, 0.1, 0.5)
+    assert np.linalg.norm(far) > 2 * np.linalg.norm(near)
+    assert np.all(near > 0)
+    assert trackerr.camera_covariance(pose0, {}, ts.SIZE, kk, np.zeros(5)) is None
+
+
+def test_static_noise_window_slides():
+    from ledroom import trackerr
+
+    sn = trackerr.StaticNoise(window_s=5.0)
+    assert sn.add(1, 0.0, [0, 0, 0]) is None and sn.add(1, 1.0, [0.01, 0, 0]) is None
+    s = sn.add(1, 2.0, [0.02, 0, 0])
+    assert s[0] == pytest.approx(0.01) and s[1] == 0
+    for k in range(3, 20):  # old samples leave: a constant position has zero spread
+        s = sn.add(1, float(k) + 10, [1.0, 1.0, 1.0])
+    assert np.allclose(s, 0)
+
+
+def test_track_log_header_and_old_log_refused(tmp_path):
+    from types import SimpleNamespace
+
+    cl = load_script("camera-live")
+    mode = cl.TrackMode.__new__(cl.TrackMode)
+    mode.args = SimpleNamespace(log=str(tmp_path / "t.csv"))
+    mode.cols, mode.writer, mode.fh, mode.temp_c, mode.status_t = [], None, None, 21.5, 5.0
+    found = {7: (np.array([1.0, 2.0, 0.5]), np.array([0.01, 0.01, 0.03]), None)}
+    cam = {"x": 0.01, "y": 0.01, "z": 0.01, "yaw_deg": 0.2, "pitch_deg": 0.2}
+    mode._log(found, {"position": [1, 2], "sharpness": 0.5}, 4.9, "markers", cam)
+    mode.fh.close()
+    rows = (tmp_path / "t.csv").read_text().splitlines()
+    head, row = rows[0].split(","), rows[1].split(",")
+    assert len(head) == len(row) and row[head.index("temp_c")] == "21.5"
+    assert row[head.index("pose_src")] == "markers" and row[head.index("sz")] == "0.0300"
+    assert row[head.index("static_sx")] == ""  # fewer than 3 samples: blank, not zero
+    old = tmp_path / "old.csv"
+    old.write_text("t,tag,x,y,z\n")
+    mode.args = SimpleNamespace(log=str(old))
+    mode.writer = None
+    with pytest.raises(SystemExit):
+        mode._log(found, None, 4.9, "saved", None)
