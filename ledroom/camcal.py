@@ -152,8 +152,14 @@ def detect_charuco(image: np.ndarray, board) -> tuple[np.ndarray | None, np.ndar
     return corners, ids
 
 
-def calibrate_intrinsics(views, board, size: tuple[int, int]) -> Intrinsics:
-    """Camera matrix and distortion from ``views``, a list of (corners, ids) pairs."""
+def calibrate_intrinsics(
+    views, board, size: tuple[int, int], *, free_k3: bool = False
+) -> Intrinsics:
+    """Camera matrix and distortion from ``views``, a list of (corners, ids) pairs.
+
+    The radial term k3 is held at 0 unless ``free_k3``: with a small board and few tilted views
+    it is unconstrained and soaks up error (real PS3 Eye fit: k3 = -12, fx = 982 for a 75 deg lens).
+    """
     import cv2
 
     obj, img = [], []
@@ -161,8 +167,68 @@ def calibrate_intrinsics(views, board, size: tuple[int, int]) -> Intrinsics:
         o, i = board.matchImagePoints(corners, ids)
         obj.append(o)
         img.append(i)
-    rms, K, dist, _, _ = cv2.calibrateCamera(obj, img, size, None, None)
+    flags = 0 if free_k3 else cv2.CALIB_FIX_K3
+    rms, K, dist, _, _ = cv2.calibrateCamera(obj, img, size, None, None, flags=flags)
     return Intrinsics(K, dist.ravel(), float(rms), (int(size[0]), int(size[1])))
+
+
+TILT_MIN_DEG = (
+    20.0  # a view counts as tilted when the board normal is this far off the optical axis
+)
+TILTED_VIEWS_NEEDED = 3
+EDGE_FRAC = 0.2  # kept corners must reach within this fraction of each image edge
+
+
+def view_tilt_deg(corners, ids, board, size: tuple[int, int]) -> float | None:
+    """Angle between the board's normal and the optical axis, from a rough pinhole (f = width).
+
+    Rough on purpose: the real intrinsics are what is being solved for; 20 deg of tilt is
+    far larger than the error of this guess. None when the pose cannot be solved.
+    """
+    import cv2
+
+    o, i = board.matchImagePoints(corners, ids)
+    K = np.array([[size[0], 0, size[0] / 2], [0, size[0], size[1] / 2], [0, 0, 1.0]])
+    ok, rvec, _ = cv2.solvePnP(o, i, K, None)
+    if not ok:
+        return None
+    R, _ = cv2.Rodrigues(rvec)
+    return math.degrees(math.acos(min(1.0, abs(float(R[2, 2])))))
+
+
+def coverage_gaps(views, board, size: tuple[int, int]) -> list[str]:
+    """What the kept views still lack for a trustworthy fit; empty when they suffice."""
+    w, h = size
+    pts = (
+        np.concatenate([np.asarray(c, float).reshape(-1, 2) for c, _ in views])
+        if views
+        else np.empty((0, 2))
+    )
+    gaps = []
+    if len(pts) == 0 or pts[:, 0].min() > EDGE_FRAC * w:
+        gaps.append("left edge")
+    if len(pts) == 0 or pts[:, 0].max() < (1 - EDGE_FRAC) * w:
+        gaps.append("right edge")
+    if len(pts) == 0 or pts[:, 1].min() > EDGE_FRAC * h:
+        gaps.append("top edge")
+    if len(pts) == 0 or pts[:, 1].max() < (1 - EDGE_FRAC) * h:
+        gaps.append("bottom edge")
+    for name, sel in (
+        ("top-left", lambda p: (p[:, 0] < w / 2) & (p[:, 1] < h / 2)),
+        ("top-right", lambda p: (p[:, 0] >= w / 2) & (p[:, 1] < h / 2)),
+        ("bottom-left", lambda p: (p[:, 0] < w / 2) & (p[:, 1] >= h / 2)),
+        ("bottom-right", lambda p: (p[:, 0] >= w / 2) & (p[:, 1] >= h / 2)),
+    ):
+        if len(pts) == 0 or not sel(pts).any():
+            gaps.append(f"{name} quadrant")
+    tilts = [view_tilt_deg(c, i, board, size) for c, i in views]
+    n_tilted = sum(t is not None and t > TILT_MIN_DEG for t in tilts)
+    if n_tilted < TILTED_VIEWS_NEEDED:
+        gaps.append(
+            f"tilted views {n_tilted}/{TILTED_VIEWS_NEEDED} "
+            f"(tilt the board over {TILT_MIN_DEG:.0f} deg)"
+        )
+    return gaps
 
 
 def save_intrinsics(path: Path | str, name: str, intr: Intrinsics) -> None:
@@ -404,26 +470,51 @@ def _frames(args):
 def _cmd_intrinsics(args) -> int:
     board = make_board()
     views, size = [], None
-    for frame in _frames(args):
-        size = (frame.shape[1], frame.shape[0])
-        corners, ids = detect_charuco(frame, board)
-        if corners is None or len(ids) < MIN_BOARD_CORNERS:
-            continue
-        pts = {int(i): c.reshape(2) for i, c in zip(ids.ravel(), corners, strict=True)}
-        if any(_view_shift(pts, v) < MIN_VIEW_SHIFT_PX for v in kept_points(views)):
-            continue
-        views.append((corners, ids))
-        print(f"kept view {len(views)} ({len(ids)} corners)", flush=True)
-        if len(views) >= args.views:
-            break
+    try:
+        for frame in _frames(args):
+            size = (frame.shape[1], frame.shape[0])
+            corners, ids = detect_charuco(frame, board)
+            if corners is None or len(ids) < MIN_BOARD_CORNERS:
+                continue
+            pts = {int(i): c.reshape(2) for i, c in zip(ids.ravel(), corners, strict=True)}
+            if any(_view_shift(pts, v) < MIN_VIEW_SHIFT_PX for v in kept_points(views)):
+                continue
+            views.append((corners, ids))
+            gaps = coverage_gaps(views, board, size)
+            print(
+                f"kept view {len(views)} ({len(ids)} corners); still missing: "
+                f"{', '.join(gaps) if gaps else 'nothing'}",
+                flush=True,
+            )
+            if len(views) >= args.views and not gaps:
+                break  # enough views, and they cover the image
+    except KeyboardInterrupt:
+        print("stopped; solving with the views kept")
     if len(views) < 3 and not args.image:
         raise SystemExit(f"only {len(views)} usable views; show the board at more angles")
     if not views:
         raise SystemExit("board not found in any image")
-    intr = calibrate_intrinsics(views, board, size)
+    intr = calibrate_intrinsics(views, board, size, free_k3=args.free_k3)
+    hfov = intr.hfov_deg()
+    print(f"rms {intr.rms:.3f} px, hfov {hfov:.1f} deg, k = {np.round(intr.dist, 3).tolist()}")
+    problems = [
+        f"views do not cover the image: {', '.join(g)}"
+        for g in [coverage_gaps(views, board, size)]
+        if g
+    ]
+    if args.expect_hfov and not args.expect_hfov[0] <= hfov <= args.expect_hfov[1]:
+        problems.append(
+            f"hfov {hfov:.1f} deg is outside the expected {args.expect_hfov[0]:g}-"
+            f"{args.expect_hfov[1]:g} deg"
+        )
+    if problems and not args.force:
+        for p in problems:
+            print(f"refusing to save: {p}")
+        print("nothing written (--force saves anyway)")
+        return 1
     path = Path(args.config) / "cameras" / f"{args.name}.json"
     save_intrinsics(path, args.name, intr)
-    print(f"rms {intr.rms:.3f} px, hfov {intr.hfov_deg():.1f} deg, wrote {path}")
+    print(f"wrote {path}" + (" (forced despite the problems above)" if problems else ""))
     return 0
 
 
@@ -493,6 +584,15 @@ def main(argv: list[str] | None = None) -> int:
         p.set_defaults(fn=fn)
         if name == "intrinsics":
             p.add_argument("--views", type=int, default=TARGET_VIEWS)
+            p.add_argument(
+                "--free-k3", action="store_true", help="fit k3 too (default: fixed at 0)"
+            )
+            p.add_argument(
+                "--expect-hfov", nargs=2, type=float, metavar=("LO", "HI"),
+                help="refuse to save when the fitted horizontal FOV is outside LO..HI degrees "
+                "(PS3 Eye: 50 80; Kinect RGB: 50 65)",
+            )  # fmt: skip
+            p.add_argument("--force", action="store_true", help="save despite failed checks")
         else:
             p.add_argument("--once", action="store_true", help="one pose, write, exit")
             p.add_argument("--markers", default=str(CONFIG_DIR / "markers.toml"))

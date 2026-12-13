@@ -86,6 +86,15 @@ distances and tilts:
     python3 -m ledroom.camcal intrinsics --device /dev/video8 --name kinect
     python3 -m ledroom.camcal intrinsics --device /dev/video9 --name eye
 
+Fit guards (added after degenerate fits on the Pi: PS3 Eye fx 982 = 36 deg, k3 -12; Kinect
+k1 0.36, k3 1.57): k3 is held at 0 (`--free-k3` fits it). After each kept view it prints what
+is still missing: the four image edges (kept corners must come within 20 % of each), the four
+quadrants, and at least 3 views with the board tilted over 20 deg. It keeps going past the view
+count until nothing is missing (Ctrl-C solves with what it has). It refuses to save, and says
+why, if coverage is still lacking or the fitted field of view is outside `--expect-hfov LO HI`
+(use `50 80` for the PS3 Eye, `50 65` for the Kinect RGB); `--force` saves anyway. Move the
+board to the corners and tilt it; a board held frontal in the centre cannot give a lens fit.
+
 It keeps a frame when 8 or more board corners are seen and the board moved at least 25 px
 since the kept frames, stops at 25, and writes `config/cameras/<name>.json`. Aim for an RMS
 under about 0.5 px. Offline: `--image a.png b.png ...`.
