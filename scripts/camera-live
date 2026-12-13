@@ -435,6 +435,25 @@ class SurveyMode(Mode):
         ]
         self.kfile.write_text(json.dumps(rows))
 
+    def _archive(self, img, depth) -> tuple[str | None, str | None]:
+        """Save the keyframe's JPEG and 16-bit depth PNG; paths relative to the config dir.
+
+        ``python3 -m ledroom.survey resolve`` re-detects and re-solves from these, so a better
+        lens calibration or detector can be applied later. Names carry the capture time in
+        milliseconds, so nothing is overwritten and nothing is deleted.
+        """
+        import cv2
+
+        cfg = Path(self.args.config)
+        stem = f"survey_frames/{self.name}/{int(time.time() * 1000)}"
+        (cfg / stem).parent.mkdir(parents=True, exist_ok=True)
+        image = depth_png = None
+        if cv2.imwrite(str(cfg / f"{stem}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+            image = f"{stem}.jpg"
+        if depth is not None and cv2.imwrite(str(cfg / f"{stem}_depth.png"), depth):
+            depth_png = f"{stem}_depth.png"
+        return image, depth_png
+
     def _novel(self, room) -> bool:
         for f in self.frames:
             if f.camera != self.name:
@@ -455,7 +474,10 @@ class SurveyMode(Mode):
                 if depth is not None
                 else (None, None)
             )
-            self.frames.append(survey.Frame(self.name, room, dep or None, info or None))
+            image, depth_png = self._archive(img, depth)
+            self.frames.append(
+                survey.Frame(self.name, room, dep or None, info or None, image, depth_png)
+            )
             self.since += 1
             self._save_keyframes()
             if self.since >= self.args.every and self.busy.acquire(blocking=False):
@@ -473,9 +495,20 @@ class SurveyMode(Mode):
 
     def _solve(self, final: bool = False):
         try:
-            self.last = survey.solve_survey(self.spec, self.cams, list(self.frames))
+            frames = list(self.frames)
+            self.last = survey.solve_survey(self.spec, self.cams, frames, depth_bias=True)
             self.report = survey.format_report(self.last)
+            if final and getattr(self.args, "cv", 0):
+                k = min(self.args.cv, len(frames))
+                cv = survey.cross_validate(
+                    self.spec, self.cams, frames, k, depth_bias=True
+                )
+                self.report += survey.format_cv(cv)
             print("\n".join(self.report), flush=True)
+            if final:
+                out = Path(self.args.config) / "survey_report.txt"
+                out.write_text("\n".join(self.report) + "\n")
+                print(f"wrote {out}")
             if self.args.write:
                 out = Path(self.args.config) / "markers.survey.toml"
                 out.write_text(survey.markers_toml(self.last, self.spec.size_m))
@@ -649,6 +682,7 @@ def main(argv=None) -> int:
     ap.add_argument("--survey", help="default: <config>/survey.toml")
     ap.add_argument("--keyframes", help="default: <config>/survey_frames.json")
     ap.add_argument("--every", type=int, default=3, help="survey: re-solve every N keyframes")
+    ap.add_argument("--cv", type=int, default=0, metavar="K", help="survey: K-fold validation at the end")
     ap.add_argument("--array", help="pose: array name to print in the room.toml snippet")
     ap.add_argument("--status-url", default=STATUS_URL)
     ap.add_argument("--no-status", action="store_true")
