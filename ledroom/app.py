@@ -33,6 +33,7 @@ MODES = (
     "pong",
     "wave",
     "bloom",
+    "external",  # another program drives the strip: render is black, step sends nothing
 )
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
@@ -344,7 +345,8 @@ class App:
             cfg.leds.ma_per_channel,
             cfg.leds.idle_ma_per_led,
         )
-        self.sender.send(frame)
+        if mode != "external":  # M17: another program owns the strip, so no flicker from us
+            self.sender.send(frame)
 
         state = State(
             mode=mode,
@@ -722,4 +724,6 @@ def render(
     if mode in ("wave", "bloom"):
         # wave_field (WaveField or BloomField) is stepped by App.step; None is black.
         return np.zeros((n, 3), np.uint8) if wave_field is None else wave_field.render()
+    if mode == "external":
+        return np.zeros((n, 3), np.uint8)  # M17: never sent; another program drives the strip
     raise ValueError(f"unknown mode {mode!r}")

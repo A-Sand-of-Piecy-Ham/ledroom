@@ -64,7 +64,31 @@ def _calibrate(args) -> int:
     from .config import load_config
 
     cfg = load_config(args.config)
-    return run_calibration(cfg, device=args.device, out=args.out, level=args.level)
+    device = args.device or {"eye": "/dev/video9"}.get(args.camera, "/dev/video9")
+    if args.walls:
+        from .calib import run_wall_calibration
+
+        try:
+            walls = tuple(int(v) for v in args.walls.split(","))
+            z_range = tuple(float(v) for v in args.z_range.split(",")) if args.z_range else None
+        except ValueError:
+            print("--walls takes two marker ids like 8,1; --z-range two heights like 2.1,2.6")
+            return 2
+        if len(walls) != 2 or (z_range is not None and len(z_range) != 2):
+            print("--walls takes two marker ids like 8,1; --z-range two heights like 2.1,2.6")
+            return 2
+        return run_wall_calibration(
+            cfg,
+            device,
+            args.camera,
+            args.markers,
+            walls,
+            args.out,
+            z_range=z_range,
+            pitch=args.pitch,
+            level=args.level,
+        )
+    return run_calibration(cfg, device=device, out=args.out, level=args.level)
 
 
 def _classify(args) -> int:
@@ -91,7 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(fn=_audio_record)
 
     cal = sub.add_parser("calibrate", help="find each LED with the camera; write the LED map")
-    cal.add_argument("--device", default="/dev/video9", help="V4L2 camera (PS3 Eye)")
+    cal.add_argument("--device", help="V4L2 camera; default from --camera (eye: /dev/video9)")
+    cal.add_argument("--camera", default="eye", help="intrinsics name in config/cameras/")
+    cal.add_argument("--walls", help="two wall marker ids, e.g. 8,1: fit the strip to the walls")
+    cal.add_argument("--markers", default="config/markers.survey.toml", help="surveyed markers")
+    cal.add_argument("--z-range", help="strip height bounds lo,hi in metres (default: markers')")
+    cal.add_argument("--pitch", type=float, help="LED pitch in metres, if known (default: fit)")
     cal.add_argument("--out", default="config/led_map.json")
     cal.add_argument("--level", type=int, default=80, help="test LED brightness 0..255")
     cal.set_defaults(fn=_calibrate)
