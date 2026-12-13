@@ -406,7 +406,9 @@ class SurveyMode(Mode):
                     {int(i): np.array(v) for i, v in d["depth"].items()}
                     if d.get("depth")
                     else None,
-                    {int(i): v for i, v in d["depth_info"].items()} if d.get("depth_info") else None,
+                    {int(i): v for i, v in d["depth_info"].items()}
+                    if d.get("depth_info")
+                    else None,
                     d.get("image"),
                     d.get("depth_png"),
                 )
@@ -427,7 +429,9 @@ class SurveyMode(Mode):
                 "camera": f.camera,
                 "corners": {str(i): c.tolist() for i, c in f.corners.items()},
                 "depth": {str(i): v.tolist() for i, v in f.depth.items()} if f.depth else None,
-                "depth_info": {str(i): v for i, v in f.depth_info.items()} if f.depth_info else None,
+                "depth_info": {str(i): v for i, v in f.depth_info.items()}
+                if f.depth_info
+                else None,
                 "image": f.image,
                 "depth_png": f.depth_png,
             }
@@ -682,7 +686,7 @@ def main(argv=None) -> int:
     ap.add_argument("--survey", help="default: <config>/survey.toml")
     ap.add_argument("--keyframes", help="default: <config>/survey_frames.json")
     ap.add_argument("--every", type=int, default=3, help="survey: re-solve every N keyframes")
-    ap.add_argument("--cv", type=int, default=0, metavar="K", help="survey: K-fold validation at the end")
+    ap.add_argument("--cv", type=int, default=0, metavar="K", help="survey: K-fold at the end")
     ap.add_argument("--array", help="pose: array name to print in the room.toml snippet")
     ap.add_argument("--status-url", default=STATUS_URL)
     ap.add_argument("--no-status", action="store_true")

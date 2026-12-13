@@ -239,3 +239,60 @@ def test_compare_markers_reports_differences():
     assert only_a == [2] and only_b == [3]
     assert np.linalg.norm(diffs[1]) == pytest.approx(0.05)
     assert "rms 5.0 cm" in "\n".join(survey.format_comparison(diffs, only_a, only_b))
+
+
+# --- 5. depth-noise and 6. survey-compare scripts -------------------------------------------
+
+
+def test_depth_noise_recovers_sigma_and_plane_residual():
+    dn = load_script("depth-noise")
+    rng = np.random.default_rng(0)
+    v, u = np.mgrid[0:480, 0:640]
+    inv = 1.0 / 2000.0 + 2e-8 * (u - 320) + 1e-8 * (v - 240)  # a tilted plane, 1/z linear
+    clean = 1.0 / inv
+    stack = (clean + rng.normal(0, 6.0, (40, 480, 640))).round().astype(np.uint16)
+    res = dn.analyse(stack)
+    assert res["distance_m"] == pytest.approx(2.0, abs=0.02)
+    assert res["temporal_sigma_mm"] == pytest.approx(6.0, abs=0.5)
+    assert res["spatial_rms_mm"] < 2.0  # mean of 40 frames about the true plane: 6/sqrt(40)
+
+
+def test_depth_noise_registration_offset_and_flat_scene_warning():
+    dn = load_script("depth-noise")
+    depth = np.full((120, 160), 3000.0)
+    depth[40:80, 50:110] = 1500.0  # a box in front of a wall
+    shifted = np.roll(depth, (2, 3), axis=(0, 1))  # depth lands 3 px right, 2 px down
+    gray = np.full((120, 160), 90.0)
+    gray[40:80, 50:110] = 200.0
+    gray = cv2.GaussianBlur(gray, (0, 0), 1.5)
+    dx, dy, peak = dn.registration_offset(gray, shifted)
+    assert (dx, dy) == pytest.approx((3.0, 2.0), abs=0.4) and peak > dn.MIN_PEAK
+    _, _, flat_peak = dn.registration_offset(
+        np.random.default_rng(1).normal(100, 5, (120, 160)), np.full((120, 160), 2000.0)
+    )
+    assert flat_peak < dn.MIN_PEAK
+
+
+def test_depth_noise_csv_rows_append(tmp_path):
+    dn = load_script("depth-noise")
+    row = dict.fromkeys(dn.COLUMNS, 1)
+    dn.append_csv(tmp_path / "n.csv", row)
+    dn.append_csv(tmp_path / "n.csv", row)
+    assert len((tmp_path / "n.csv").read_text().splitlines()) == 3  # header + 2 rows
+
+
+def test_survey_compare_script(tmp_path, capsys):
+    sc = load_script("survey-compare")
+    spec = survey.load_survey(ts.EXAMPLE)
+    res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1))
+    a, b = tmp_path / "a.toml", tmp_path / "b.toml"
+    a.write_text(survey.markers_toml(res, spec.size_m))
+    shifted = {i: m for i, m in res.markers.items()}
+    shifted[0] = camcal.Marker(
+        0, tuple(np.array(res.markers[0].center) + [0.03, 0, 0]), res.markers[0].kind,
+        res.markers[0].yaw_deg, res.markers[0].roll_deg,
+    )  # fmt: skip
+    res.markers = shifted
+    b.write_text(survey.markers_toml(res, spec.size_m))
+    assert sc.main([str(a), str(b)]) == 0
+    assert "max 3.0 cm" in capsys.readouterr().out

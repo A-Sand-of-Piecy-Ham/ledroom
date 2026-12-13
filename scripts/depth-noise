@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Measure the Kinect's depth noise on a flat surface, for the survey's depth sigma curve.
+
+    scripts/depth-noise [--frames 100] [--label wall-2m] [--csv config/depth_noise.csv]
+                        [--plot noise.png] [--rgb /dev/video41]
+
+Point the Kinect square at a flat wall (or a floor of known flatness) and run this once at
+about 1, 2 and 3 m. It records N registered depth frames from the kinect-bridge shared memory
+(ledroom.kinect_shm), over the central 60 percent of the image, and reports
+
+  * distance: median measured depth, m;
+  * temporal sigma: per-pixel standard deviation over the N frames, median over pixels, mm
+    (noise of one reading, with the sensor's own quantisation);
+  * spatial residual: RMS of the mean depth about a fitted plane, mm. The plane is fitted as
+    1/z = a*u + b*v + c, which is exactly linear in pixel coordinates for any flat surface, so
+    no intrinsics are needed. This is what a per-corner plane fit sees, and includes
+    pixel-to-pixel fixed pattern as well as a wall that is not flat;
+  * the survey's assumed sigma at that distance (ledroom.survey.depth_sigma);
+  * registration offset: shift (dx, dy) in pixels that best aligns the colour image's edges
+    with the depth image's discontinuities, with the strength of the correlation peak. It
+    needs a scene with depth steps (a box, a door frame); on a bare wall it says so.
+
+A row is appended to the CSV so the three distances end up in one table. --plot writes sigma
+against distance with the survey's assumed curve (needs matplotlib; skipped without it).
+"""
+
+import argparse
+import csv
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ledroom import kinect_shm, survey  # noqa: E402
+
+COLUMNS = [
+    "time", "label", "frames", "distance_m", "valid_fraction", "temporal_sigma_mm",
+    "spatial_rms_mm", "assumed_sigma_mm", "reg_dx_px", "reg_dy_px", "reg_peak",
+]  # fmt: skip
+CENTRE = 0.6  # fraction of the image, around the centre, used for the plane fit
+MAX_SHIFT_PX = 10
+MIN_PEAK = 0.15  # normalised correlation below this is "no usable depth edges"
+
+
+def record(reader, n: int, timeout_s: float = 60.0) -> tuple[np.ndarray, list[float]]:
+    """N distinct frames (n, h, w) uint16 and their wall-clock times."""
+    frames, times, last = [], [], -1
+    t0 = time.time()
+    while len(frames) < n:
+        if time.time() - t0 > timeout_s:
+            raise SystemExit(f"only {len(frames)} of {n} frames in {timeout_s:.0f} s")
+        got = reader.read()
+        if got is None or got[1] == last:
+            time.sleep(0.005)
+            continue
+        frames.append(got[0])
+        times.append(got[2])
+        last = got[1]
+    return np.stack(frames), times
+
+
+def analyse(stack: np.ndarray) -> dict:
+    """Noise numbers from (n, h, w) uint16 mm frames (0 = no reading)."""
+    n, h, w = stack.shape
+    d = stack.astype(float)
+    valid = stack > 0
+    always = valid.all(axis=0)  # pixels that read in every frame
+    mean = np.where(always, d.mean(axis=0), np.nan)
+    sd = np.where(always, d.std(axis=0, ddof=1), np.nan) if n > 1 else np.full((h, w), np.nan)
+    y0, y1 = int(h * (1 - CENTRE) / 2), int(h * (1 + CENTRE) / 2)
+    x0, x1 = int(w * (1 - CENTRE) / 2), int(w * (1 + CENTRE) / 2)
+    m = mean[y0:y1, x0:x1]
+    v, u = np.mgrid[y0:y1, x0:x1]
+    ok = np.isfinite(m)
+    if ok.sum() < 200:
+        raise SystemExit("too few pixels with a depth reading in every frame")
+    inv = 1.0 / m[ok]
+    A = np.column_stack([u[ok], v[ok], np.ones(ok.sum())])
+    coef, *_ = np.linalg.lstsq(A, inv, rcond=None)
+    pred = 1.0 / (A @ coef)
+    resid = m[ok] - pred
+    keep = np.abs(resid) < 4 * 1.4826 * np.median(np.abs(resid - np.median(resid))) + 1e-9
+    return {
+        "distance_m": float(np.median(m[ok])) / 1000.0,
+        "valid_fraction": float(valid.mean()),
+        "temporal_sigma_mm": float(np.nanmedian(sd[y0:y1, x0:x1])),
+        "spatial_rms_mm": float(np.sqrt(np.mean(resid[keep] ** 2))),
+        "mean": mean,
+    }
+
+
+def _grad_mag(img: np.ndarray) -> np.ndarray:
+    gy, gx = np.gradient(img.astype(float))
+    return np.hypot(gx, gy)
+
+
+def registration_offset(gray: np.ndarray, mean_depth: np.ndarray) -> tuple[float, float, float]:
+    """Shift (dx, dy) of the depth image relative to colour, and the correlation peak.
+
+    Correlates the colour image's gradient magnitude with the depth image's gradient magnitude
+    (depth holes filled with the median first) over shifts of +-MAX_SHIFT_PX, then refines the
+    maximum to a sub-pixel position with a parabola in each axis. Positive dx: depth features
+    sit dx pixels to the right of the same colour features. The peak is the normalised
+    correlation; below MIN_PEAK the scene has no depth steps to lock on and the shift means
+    nothing.
+    """
+    h, w = gray.shape
+    dep = np.where(np.isfinite(mean_depth), mean_depth, np.nanmedian(mean_depth))
+    if dep.shape != gray.shape:
+        raise ValueError(f"colour {gray.shape} and depth {dep.shape} differ in size")
+    a = _grad_mag(gray)
+    b = _grad_mag(np.minimum(dep, np.nanpercentile(dep, 99)))
+    b = np.minimum(b, np.percentile(b, 99))  # a few extreme jumps must not dominate
+    r = MAX_SHIFT_PX
+    score = np.full((2 * r + 1, 2 * r + 1), -1.0)
+    ref = a[r : h - r, r : w - r]
+    ref = (ref - ref.mean()) / (ref.std() + 1e-9)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            sh = b[r + dy : h - r + dy, r + dx : w - r + dx]  # depth sampled (dx, dy) away
+            sh = (sh - sh.mean()) / (sh.std() + 1e-9)
+            score[dy + r, dx + r] = float((ref * sh).mean())
+    iy, ix = np.unravel_index(int(np.argmax(score)), score.shape)
+
+    def refine(lo, mid, hi):
+        den = lo - 2 * mid + hi
+        return 0.0 if abs(den) < 1e-12 else 0.5 * (lo - hi) / den
+
+    fx = refine(score[iy, ix - 1], score[iy, ix], score[iy, ix + 1]) if 0 < ix < 2 * r else 0.0
+    fy = refine(score[iy - 1, ix], score[iy, ix], score[iy + 1, ix]) if 0 < iy < 2 * r else 0.0
+    return float(ix - r + fx), float(iy - r + fy), float(score[iy, ix])
+
+
+def grab_gray(device: str) -> np.ndarray | None:
+    import cv2
+
+    cap = cv2.VideoCapture(device)
+    try:
+        for _ in range(5):  # let exposure settle
+            ok, frame = cap.read()
+        if not ok:
+            return None
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    finally:
+        cap.release()
+
+
+def append_csv(path: Path, row: dict) -> None:
+    new = not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", newline="") as f:
+        wr = csv.DictWriter(f, COLUMNS)
+        if new:
+            wr.writeheader()
+        wr.writerow(row)
+
+
+def plot(path: Path, csv_path: Path) -> bool:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed: no plot (the CSV has the numbers)")
+        return False
+    rows = list(csv.DictReader(csv_path.open()))
+    d = np.array([float(r["distance_m"]) for r in rows])
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.plot(d, [float(r["temporal_sigma_mm"]) for r in rows], "o", label="temporal sigma")
+    ax.plot(d, [float(r["spatial_rms_mm"]) for r in rows], "s", label="spatial residual")
+    grid = np.linspace(0.5, max(4.0, d.max() * 1.1), 50)
+    ax.plot(grid, survey.depth_sigma(grid) * 1000, "-", label="survey assumed (10 + 3 d^2 mm)")
+    ax.set_xlabel("distance (m)")
+    ax.set_ylabel("sigma (mm)")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    return True
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--frames", type=int, default=100)
+    ap.add_argument("--label", default="", help="free text for the CSV, e.g. wall-2m")
+    ap.add_argument("--csv", type=Path, default=Path("config/depth_noise.csv"))
+    ap.add_argument("--plot", type=Path, help="write sigma vs distance to this PNG")
+    ap.add_argument("--rgb", default="/dev/video41", help="colour device, for the registration")
+    ap.add_argument("--no-registration", action="store_true")
+    ap.add_argument("--shm", default=str(kinect_shm.DEFAULT_PATH))
+    args = ap.parse_args(argv)
+
+    stack, _ = record(kinect_shm.DepthReader(args.shm), args.frames)
+    res = analyse(stack)
+    row = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "label": args.label,
+        "frames": len(stack),
+        "distance_m": round(res["distance_m"], 4),
+        "valid_fraction": round(res["valid_fraction"], 4),
+        "temporal_sigma_mm": round(res["temporal_sigma_mm"], 3),
+        "spatial_rms_mm": round(res["spatial_rms_mm"], 3),
+        "assumed_sigma_mm": round(float(survey.depth_sigma(res["distance_m"])) * 1000, 3),
+        "reg_dx_px": "",
+        "reg_dy_px": "",
+        "reg_peak": "",
+    }
+    note = ""
+    if not args.no_registration:
+        gray = grab_gray(args.rgb)
+        if gray is None:
+            note = f"registration: cannot read {args.rgb}"
+        else:
+            try:
+                dx, dy, peak = registration_offset(gray, res["mean"])
+            except ValueError as e:
+                note = f"registration: {e}"
+            else:
+                row |= {"reg_dx_px": round(dx, 2), "reg_dy_px": round(dy, 2)}
+                row["reg_peak"] = round(peak, 3)
+                note = (
+                    f"registration: depth is shifted ({dx:+.2f}, {dy:+.2f}) px from colour, "
+                    f"peak {peak:.2f}"
+                    + (
+                        ""
+                        if peak >= MIN_PEAK
+                        else f" (below {MIN_PEAK}: no depth steps in view, not meaningful)"
+                    )
+                )
+    print(
+        f"{len(stack)} frames at {row['distance_m']} m, {row['valid_fraction']:.0%} valid\n"
+        f"  temporal sigma  {row['temporal_sigma_mm']} mm (median over pixels)\n"
+        f"  spatial residual about a plane  {row['spatial_rms_mm']} mm\n"
+        f"  survey assumes  {row['assumed_sigma_mm']} mm"
+    )
+    if note:
+        print("  " + note)
+    append_csv(args.csv, row)
+    print(f"appended to {args.csv}")
+    if args.plot and plot(args.plot, args.csv):
+        print(f"wrote {args.plot}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
