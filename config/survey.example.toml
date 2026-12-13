@@ -18,6 +18,14 @@ source_size_m = 0.100   # source tags ids 20-25, nominal, unmeasured: set it onc
 MAX_X = 4.0
 MAX_Y = 3.5
 H = 2.5
+
+# Measured interior corner angles (optional), held as priors on the fitted wall lines.
+# at: "0,0", "MAX_X,0", "MAX_X,MAX_Y" or "0,MAX_Y"; every wall line it touches (except x = 0)
+# needs a marker giving a coordinate on it. sigma_deg defaults to 1.
+# [[corner]]
+# at = "MAX_X,0"
+# deg = 92.0
+# sigma_deg = 1.0
 X0 = 0.0                # x of the low-x wall (id 18's wall)
 
 # --- wall y = 0 (faces +y) ---

@@ -237,6 +237,16 @@ class MarkerSpec:
 
 SOFT_SIGMA_M = 0.005  # default sigma of a given coordinate or shared-value tie when soft, m
 
+# Interior angle of each room corner = 90 + sum(sign * turn) over these wall lines, turns in
+# degrees as in SurveyResult.walls (a y line y = g + k x turns atan k; an x line x = g + k y
+# reports atan k, its direction being 90 - atan k). x = 0 is the reference and never turns.
+_CORNER_LINES: dict[str, tuple[tuple[str, int], ...]] = {
+    "(0,0)": (("y=0", -1),),
+    "(MAX_X,0)": (("y=0", 1), ("x=MAX_X", 1)),
+    "(MAX_X,MAX_Y)": (("x=MAX_X", -1), ("y=MAX_Y", -1)),
+    "(0,MAX_Y)": (("y=MAX_Y", 1),),
+}
+
 
 @dataclass
 class SurveySpec:
@@ -246,6 +256,8 @@ class SurveySpec:
     markers: dict[int, MarkerSpec]
     rulers: list[Ruler] = field(default_factory=list)
     soft_sigma_m: float = SOFT_SIGMA_M  # survey.toml top-level soft_sigma_m
+    # measured interior corner angles, "(MAX_X,0)" -> (deg, sigma deg); survey.toml [[corner]]
+    corners: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def side(self, marker_id: int) -> float:
         """Side of a printed room marker: its own ``size_m`` if measured, else the default."""
@@ -325,6 +337,12 @@ def load_survey(path: Path | str) -> SurveySpec:
                 str(r.get("name", "")),
             )
         )
+    corners: dict[str, tuple[float, float]] = {}
+    for c in data.get("corner", []):
+        at = "(" + str(c["at"]).strip("() ").replace(" ", "") + ")"
+        if at not in _CORNER_LINES:
+            raise ValueError(f"corner {c}: at must be one of {', '.join(_CORNER_LINES)}")
+        corners[at] = (float(c["deg"]), float(c.get("sigma_deg", 1.0)))
     return SurveySpec(
         float(data.get("size_m", 0.15)),
         float(data.get("source_size_m", 0.10)),
@@ -332,6 +350,7 @@ def load_survey(path: Path | str) -> SurveySpec:
         markers,
         rulers,
         float(data.get("soft_sigma_m", SOFT_SIGMA_M)),
+        corners,
     )
 
 
@@ -837,6 +856,15 @@ class _Problem:
                 axis = 0 if abs(math.cos(math.radians(ms.yaw_deg))) > 0.5 else 1
                 self.own_axis[k] = axis
                 self.own_line[k] = self.c_line[k, axis]
+        # measured corner angles: (target deg, sigma deg, [(slope param, sign)]); a corner whose
+        # wall lines are not all in the problem cannot be held and is an error
+        self.corner_rows: list[tuple[float, float, list[tuple[int, int]]]] = []
+        names = {_line_name(key): j for key, j in self.line_param.items()}
+        for at, (deg, sd) in spec.corners.items() if walls else []:
+            missing = [n for n, _ in _CORNER_LINES[at] if n not in names]
+            if missing:
+                raise ValueError(f"corner {at}: no marker gives a coordinate on {missing}")
+            self.corner_rows.append((deg, sd, [(names[n], s) for n, s in _CORNER_LINES[at]]))
         self.s_idx = self.b_idx = -1  # depth scale and offset: corrected = s * measured + b
         if depth_bias:
             self.s_idx, self.b_idx = npar, npar + 1
@@ -1060,9 +1088,25 @@ class _Problem:
             w[idx] = 1.0 / sig**2
         return w, w * (p - self.pc)
 
+    def corner_prior(self, p):
+        """Measured corner angles as Gauss-Newton terms: (H (npar, npar), gradient, cost)."""
+        H, g, cost = np.zeros((self.npar, self.npar)), np.zeros(self.npar), 0.0
+        for deg, sd, terms in self.corner_rows:
+            j = np.zeros(self.npar)
+            ang = 90.0
+            for idx, s in terms:
+                ang += s * math.degrees(math.atan(p[idx]))
+                j[idx] += s * math.degrees(1.0) / (1.0 + p[idx] ** 2)
+            r = (ang - deg) / sd
+            j /= sd
+            H += np.outer(j, j)
+            g += j * r
+            cost += 0.5 * r * r
+        return H, g, cost
+
     def cost(self, p, r):
         w, _ = self.prior(p)
-        return _rho(r) + 0.5 * float(np.sum(w * (p - self.pc) ** 2))
+        return _rho(r) + 0.5 * float(np.sum(w * (p - self.pc) ** 2)) + self.corner_prior(p)[2]
 
 
 def _rotvec(R: np.ndarray) -> np.ndarray:
@@ -1216,8 +1260,9 @@ def _solve_once(
         sw = _huber_weights(r).ravel()
         Jw, rw = J * sw[:, None], r.ravel() * sw
         pw, pg = prob.prior(p)
-        A = Jw.T @ Jw + np.diag(pw)
-        g = Jw.T @ rw + pg
+        cH, cg, _ = prob.corner_prior(p)
+        A = Jw.T @ Jw + np.diag(pw) + cH
+        g = Jw.T @ rw + pg + cg
         diag = np.maximum(np.diag(A), 1e-9)
         improved = False
         for _ in range(12):
@@ -1245,7 +1290,7 @@ def _result(spec, frames, prob, p, r, init, iters) -> SurveyResult:
     sw = _huber_weights(r).ravel()
     Jw = J * sw[:, None]
     pw, _ = prob.prior(p)
-    A = Jw.T @ Jw + np.diag(pw)
+    A = Jw.T @ Jw + np.diag(pw) + prob.corner_prior(p)[0]
     # a tiny ridge: a direction the data cannot fix (a marker group tied to the rest by no
     # known z, say) then shows as an enormous sigma, not as a confident zero
     cov = np.linalg.inv(A + 1e-9 * np.eye(prob.npar))
@@ -1484,20 +1529,11 @@ def _line_name(key: tuple[int, str | None]) -> str:
 def _corner_angles(walls: dict[str, tuple[float, float]]) -> dict[str, float]:
     """Interior angles of the room's four corners from the fitted wall turns, degrees.
 
-    Each line's direction: a y line at its turn, an x line at 90 minus its turn (x = 0 at 90).
     Empty unless all three of y=0, x=MAX_X and y=MAX_Y were fitted.
     """
-    need = ("y=0", "x=MAX_X", "y=MAX_Y")
-    if not all(n in walls for n in need):
+    if not all(n in walls for n in ("y=0", "x=MAX_X", "y=MAX_Y")):
         return {}
-    ty0, txm, tym = walls["y=0"][0], 90.0 - walls["x=MAX_X"][0], walls["y=MAX_Y"][0]
-    tx0 = 90.0
-    return {
-        "(0,0)": tx0 - ty0,
-        "(MAX_X,0)": 180.0 + ty0 - txm,
-        "(MAX_X,MAX_Y)": txm - tym,
-        "(0,MAX_Y)": 180.0 + tym - tx0,
-    }
+    return {c: 90.0 + sum(s * walls[n][0] for n, s in terms) for c, terms in _CORNER_LINES.items()}
 
 
 def format_report(result: SurveyResult) -> list[str]:
