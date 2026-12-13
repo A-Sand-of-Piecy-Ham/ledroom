@@ -33,6 +33,7 @@ Kinect sources, tried in this order (the first line printed says which one is in
 import argparse
 import csv
 import json
+import signal
 import sys
 import threading
 import time
@@ -448,7 +449,10 @@ class SurveyMode(Mode):
             }
             for f in self.frames
         ]
-        self.kfile.write_text(json.dumps(rows))
+        # write then rename, so a kill mid-write cannot leave a truncated keyframe file
+        tmp = self.kfile.with_suffix(self.kfile.suffix + ".tmp")
+        tmp.write_text(json.dumps(rows))
+        tmp.replace(self.kfile)
 
     def _archive(self, img, depth) -> tuple[str | None, str | None]:
         """Save the keyframe's JPEG and 16-bit depth PNG; paths relative to the config dir.
@@ -570,11 +574,24 @@ class SurveyMode(Mode):
                 self.busy.release()
 
     def finish(self):
-        with self.busy:
-            if len(self.frames) >= 2:
-                self._solve(final=True)
-            else:
-                print("too few keyframes to solve")
+        """Final solve on exit. Nothing here is the only copy: every keyframe is already in
+        the keyframe file and archive, and with --write every good periodic solve has already
+        rewritten markers.survey.toml, so a second Ctrl-C here loses only the final report."""
+        if self.frames:
+            self._save_keyframes()
+        print(f"keyframes: {len(self.frames)} in {self.kfile}", flush=True)
+        try:
+            with self.busy:
+                if len(self.frames) >= 2:
+                    self._solve(final=True)
+                else:
+                    print("too few keyframes to solve")
+        except KeyboardInterrupt:
+            print(
+                "final solve interrupted; the last periodic solve is what is on disk. "
+                "Redo it offline: python3 -m ledroom.survey resolve",
+                flush=True,
+            )
 
 
 class PoseMode(Mode):
@@ -826,6 +843,12 @@ def main(argv=None) -> int:
     intr_path = Path(args.config) / "cameras" / f"{name}.json"
     mode: Mode | None = None
     n, t0 = 0, time.time()
+
+    def _interrupt(signum, _frame):  # ssh drop (SIGHUP) or kill (SIGTERM): exit like Ctrl-C
+        raise KeyboardInterrupt
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, _interrupt)
     try:
         while True:
             got = src.read()
