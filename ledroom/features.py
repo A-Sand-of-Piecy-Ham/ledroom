@@ -180,8 +180,10 @@ class NoiseGate:
         bg_smooth_s: float = 0.5,
         decay_db_per_s: float = 6.0,
         range_db: float = 30.0,
+        cross_band_db: float = np.inf,
     ):
         self._rate = rate
+        self._cross = cross_band_db
         self._lo, self._hi = float(edges_hz[0]), float(edges_hz[-1])
         self._margin = margin_db
         self._span = min_span_db
@@ -219,6 +221,10 @@ class NoiseGate:
             )
         self._peak = np.maximum(level, self._peak - self._decay * dt)
         peak = np.maximum(self._peak, self._bg + self._span)
+        # A band's reference may not sink more than cross_band_db below the loudest
+        # band's: without this an overtone 30 dB under its note lit at full scale,
+        # so every note also lit the octaves above it.
+        peak = np.maximum(peak, float(self._peak.max()) - self._cross)
         target = np.clip((level - (peak - self._range)) / self._range, 0.0, 1.0)
         target = np.where(level < self._bg + self._margin, 0.0, target)
         self.flatness = spectral_flatness(block, self._rate, self._lo, self._hi)
