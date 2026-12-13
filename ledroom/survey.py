@@ -2244,10 +2244,18 @@ def resolve(
     )
     lines = notes + format_spec_check(conflicts) + format_report(result)
     if cv_folds:
-        cv = cross_validate(
-            spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth, soft=True
-        )
-        lines += format_cv(cv)
+        # More folds than keyframes cannot be dealt: cap K at the keyframe count (leave-one-out)
+        # rather than lose the whole report to cross_validate's ValueError.
+        k = min(cv_folds, len(frames))
+        if k < 2:
+            lines.append(f"  cross-validation: needs 2+ keyframes, have {len(frames)}")
+        else:
+            if k < cv_folds:
+                lines.append(f"  cross-validation: {len(frames)} keyframes, K lowered to {k}")
+            cv = cross_validate(
+                spec, cams, frames, k, use_depth=use_depth, depth_bias=use_depth, soft=True
+            )
+            lines += format_cv(cv)
     if bootstrap:
         lines += format_bootstrap(
             bootstrap_survey(
