@@ -2056,7 +2056,75 @@ def markers_toml(result: SurveyResult, size_m: float) -> str:
             out.append(f"size_m = {m.size_m:.4f}")
     for i in result.unseen:
         out.append(f"# id {i}: never seen, not written")
+    walls = {n: result.shared[n] for n in ("MAX_X", "MAX_Y") if n in result.shared}
+    if walls or result.walls:
+        out += [
+            "",
+            "# Fitted wall lines for WallFrame: shared values and slopes k = tan(turn).",
+            "[walls]",
+        ]
+        out += [f"{n} = {v:.4f}" for n, v in walls.items()]
+        out += [
+            f'"{line}" = {math.tan(math.radians(d)):.6f}' for line, (d, _) in result.walls.items()
+        ]
     return "\n".join(out) + "\n"
+
+
+@dataclass(frozen=True)
+class WallFrame:
+    """The room's fitted wall lines, to place tape-measured points on them.
+
+    ``shared`` holds the shared values (MAX_X, MAX_Y) and ``slopes`` the fitted lines by name
+    ("y=0", "x=MAX_X", "y=MAX_Y"), each a slope k = tan(turn). Meaning as in ``_Problem.centres``:
+    a given x lies on the x line named by its shared name (a plain number: the x = 0 wall, slope
+    0) as x = g + k_x y; a given y on its y line as y = g + k_y x. A line not listed has slope 0.
+    """
+
+    shared: dict[str, float] = field(default_factory=dict)
+    slopes: dict[str, float] = field(default_factory=dict)
+
+    def _line(self, axis: str, v) -> tuple[float, float]:
+        c = _parse_coord(v)
+        if c.free:
+            raise ValueError(
+                f"{axis} coordinate is empty: want a number, NAME, NAME + c or NAME - c"
+            )
+        if c.shared is None:
+            g = c.value
+            name = "y=0" if axis == "y" else "x=0"
+        else:
+            if c.shared not in self.shared:
+                raise ValueError(f"{axis} coordinate {v!r}: {c.shared!r} is not in [walls]")
+            g = self.shared[c.shared] + c.value
+            name = f"{axis}={c.shared}"
+        return g, self.slopes.get(name, 0.0)
+
+    def point(self, x, y) -> tuple[float, float]:
+        """Room (x, y) of a point given as tape distances from the walls (survey coordinates)."""
+        gx, kx = self._line("x", x)
+        gy, ky = self._line("y", y)
+        det = 1.0 - kx * ky
+        return ((gx + kx * gy) / det, (gy + ky * gx) / det)
+
+    def turn_deg(self, line_name: str) -> float:
+        """Degrees the wall turns off square, as ``_Problem.wall_turn``: +atan k on a y line,
+        -atan k on an x line; 0 for the x = 0 wall or a line not listed."""
+        k = self.slopes.get(line_name, 0.0)
+        if line_name.startswith("x="):
+            return -math.degrees(math.atan(k))
+        return math.degrees(math.atan(k))
+
+
+def load_walls(path: Path | str) -> WallFrame | None:
+    """The ``[walls]`` table of a markers.toml as a WallFrame; None when it has none."""
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    w = data.get("walls")
+    if w is None:
+        return None
+    slopes = {k: float(v) for k, v in w.items() if k[:2] in ("x=", "y=")}
+    shared = {k: float(v) for k, v in w.items() if k not in slopes}
+    return WallFrame(shared, slopes)
 
 
 # --- offline re-solve from the keyframe archive ---------------------------------------

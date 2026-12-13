@@ -1,6 +1,16 @@
 # Copy to config/room.toml (git-ignored) and edit. Metres, degrees, Hz.
 # Room frame: 2-D floor plan, angles counter-clockwise from +x.
 
+# The room is not square. With wall_frame = true, [leds].path and [[array]].position
+# entries are tape distances from the walls, placed on the wall lines the survey fitted
+# (the [walls] table of markers.toml next to this file). An x or y is a number (distance
+# from the x = 0 or y = 0 wall) or "MAX_X - 0.1" / "MAX_Y - 0.3" (from the far walls).
+# An array may add wall = "y=0" (or "x=MAX_X", "y=MAX_Y"): its facing_deg then also gets
+# that wall's turn. Left out, points are plain room coordinates and strings are an error.
+# wall_frame = true
+# Example:  path = [[0.0, 0.0], ["MAX_X - 0.1", 0.0]]
+#           position = ["MAX_X - 1.2", 0.0]  with  wall = "y=0"
+
 [leds]
 host = "wled.local"   # the WLED controller's name or IP
 port = 4048

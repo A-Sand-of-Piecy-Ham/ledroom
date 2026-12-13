@@ -120,19 +120,44 @@ def _tuple2(v, key: str) -> tuple[float, float]:
     return (float(v[0]), float(v[1]))
 
 
-def parse_config(data: dict) -> Config:
-    """Build a Config from parsed TOML. Raises ValueError naming the bad key."""
+def _point(v, key: str, walls) -> tuple[float, float]:
+    """An [x, y] entry: plain numbers, or (with a WallFrame) survey coordinates."""
+    if len(v) != 2:
+        raise ValueError(f"{key}: expected [x, y], got {v!r}")
+    if walls is None:
+        if any(isinstance(c, str) for c in v):
+            raise ValueError(f"{key}: {v!r} has a string; set wall_frame = true to use them")
+        return _tuple2(v, key)
+    try:
+        return walls.point(v[0], v[1])
+    except ValueError as e:
+        raise ValueError(f"{key}: {e}") from None
+
+
+def parse_config(data: dict, walls=None) -> Config:
+    """Build a Config from parsed TOML. Raises ValueError naming the bad key.
+
+    ``walls`` is a ``survey.WallFrame``: with it, ``leds.path`` and ``array.position``
+    entries may be survey coordinates ("MAX_X - 0.1") and are placed on the fitted wall lines,
+    and an array's ``wall = "y=0"`` adds that wall's turn to its ``facing_deg``. ``load_config``
+    passes it when room.toml sets ``wall_frame = true``.
+    """
     arrays = []
     for i, a in enumerate(data.get("array", [])):
         key = f"array[{i}]"
+        if "wall" in a and walls is None:
+            raise ValueError(f"{key}.wall: needs wall_frame = true")
         try:
+            facing = float(a["facing_deg"])
+            if "wall" in a:
+                facing += walls.turn_deg(str(a["wall"]))
             arr = ArrayConfig(
                 name=str(a["name"]),
                 device=str(a["device"]),
                 dtype=str(a["dtype"]),
                 mic_x=tuple(float(x) for x in a["mic_x"]),
-                position=_tuple2(a["position"], f"{key}.position"),
-                facing_deg=float(a["facing_deg"]),
+                position=_point(a["position"], f"{key}.position", walls),
+                facing_deg=facing,
                 gain_db=float(a.get("gain_db", 0.0)),
             )
         except KeyError as e:
@@ -146,7 +171,7 @@ def parse_config(data: dict) -> Config:
         raise ValueError("leds.host: missing")
     lv = dict(data["leds"])
     if "path" in lv:
-        lv["path"] = tuple(_tuple2(p, "leds.path") for p in lv["path"])
+        lv["path"] = tuple(_point(p, "leds.path", walls) for p in lv["path"])
     leds = LedConfig(**lv)
     if leds.count <= 0:
         raise ValueError("leds.count: must be positive")
@@ -161,6 +186,23 @@ def parse_config(data: dict) -> Config:
 
 
 def load_config(path: str | Path) -> Config:
-    """Read and validate a TOML config file (see config/room.example.toml)."""
+    """Read and validate a TOML config file (see config/room.example.toml).
+
+    With top-level ``wall_frame = true``, points go through the fitted wall lines of the
+    ``markers.toml`` next to the file (see ``survey.WallFrame``).
+    """
+    path = Path(path)
     with open(path, "rb") as f:
-        return parse_config(tomllib.load(f))
+        data = tomllib.load(f)
+    walls = None
+    if data.get("wall_frame"):
+        from ledroom.survey import load_walls  # lazy: survey pulls in numpy
+
+        mpath = path.parent / "markers.toml"
+        try:
+            walls = load_walls(mpath)
+        except OSError as e:
+            raise ValueError(f"wall_frame: cannot read {mpath}: {e.strerror}") from None
+        if walls is None:
+            raise ValueError(f"wall_frame: {mpath} has no [walls] table (rerun the survey)")
+    return parse_config(data, walls)
