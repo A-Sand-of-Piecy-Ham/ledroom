@@ -79,15 +79,25 @@ def analyse(stack: np.ndarray) -> dict:
         raise SystemExit("too few pixels with a depth reading in every frame")
     inv = 1.0 / m[ok]
     A = np.column_stack([u[ok], v[ok], np.ones(ok.sum())])
-    coef, *_ = np.linalg.lstsq(A, inv, rcond=None)
-    pred = 1.0 / (A @ coef)
-    resid = m[ok] - pred
-    keep = np.abs(resid) < 4 * 1.4826 * np.median(np.abs(resid - np.median(resid))) + 1e-9
+    # Refit on the inliers: one unweighted fit is dragged by anything in the
+    # centre that is not the wall (trim, furniture), and every residual with it.
+    # Seed with pixels near the median depth (the wall, if it fills the centre);
+    # seeding with all pixels lets a large intruder inflate the MAD and keep itself.
+    keep = np.abs(m[ok] - np.median(m[ok])) < 0.1 * np.median(m[ok])
+    for _ in range(5):
+        coef, *_ = np.linalg.lstsq(A[keep], inv[keep], rcond=None)
+        resid = m[ok] - 1.0 / (A @ coef)
+        mad = np.median(np.abs(resid[keep] - np.median(resid[keep])))
+        keep = np.abs(resid) < 4 * 1.4826 * mad + 1e-9
+    wall_sd = sd[y0:y1, x0:x1][ok][keep]
     return {
-        "distance_m": float(np.median(m[ok])) / 1000.0,
+        "distance_m": float(np.median(m[ok][keep])) / 1000.0,
         "valid_fraction": float(valid.mean()),
-        "temporal_sigma_mm": float(np.nanmedian(sd[y0:y1, x0:x1])),
+        # RMS, not median: depth is quantised, so most pixels at 1 m never change
+        # over 100 frames and a median of their std reads 0.
+        "temporal_sigma_mm": float(np.sqrt(np.mean(wall_sd**2))),
         "spatial_rms_mm": float(np.sqrt(np.mean(resid[keep] ** 2))),
+        "plane_fraction": float(keep.mean()),
         "mean": mean,
     }
 
@@ -137,7 +147,9 @@ def registration_offset(gray: np.ndarray, mean_depth: np.ndarray) -> tuple[float
 def grab_gray(device: str) -> np.ndarray | None:
     import cv2
 
-    cap = cv2.VideoCapture(device)
+    # A /dev path string sends OpenCV to GStreamer first, which cannot type a
+    # v4l2loopback stream; camcal opens the same device with CAP_V4L2.
+    cap = cv2.VideoCapture(int(device) if device.isdigit() else device, cv2.CAP_V4L2)
     try:
         for _ in range(5):  # let exposure settle
             ok, frame = cap.read()
@@ -233,8 +245,10 @@ def main(argv=None) -> int:
                 )
     print(
         f"{len(stack)} frames at {row['distance_m']} m, {row['valid_fraction']:.0%} valid\n"
-        f"  temporal sigma  {row['temporal_sigma_mm']} mm (median over pixels)\n"
-        f"  spatial residual about a plane  {row['spatial_rms_mm']} mm\n"
+        f"  temporal sigma  {row['temporal_sigma_mm']} mm (RMS over wall pixels)\n"
+        f"  spatial residual about a plane  {row['spatial_rms_mm']} mm"
+        f" ({res['plane_fraction']:.0%} of the centre on the plane;"
+        " under ~80% means something besides the wall is in the middle)\n"
         f"  survey assumes  {row['assumed_sigma_mm']} mm"
     )
     if note:
