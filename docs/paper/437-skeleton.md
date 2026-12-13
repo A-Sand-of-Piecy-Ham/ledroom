@@ -227,13 +227,16 @@ Measured (the source of each number is in brackets):
 
 Still to measure (each about 10 min; pick 1–2). First, two prerequisites:
 
-- `sudo systemctl restart ledroom` on the Pi (loads `/touch` and the
-  latest code).
-- Tape-measure in room metres (origin at the corner where walls x = 0 and
-  y = 0 meet; x along the y = 0 wall, as in the room plan): each array's
-  centre and the direction it faces, and the strip's start, each corner
-  it turns and its end. These go into `config/room.toml` (`position`,
-  `facing_deg`, `path`). Without them the position trial and locate mode
+- Restart done 2026-12-13.
+- Array poses and the strip path, from the cameras (no tape): both
+  arrays sit inside cameras, so `scripts/camera-live --camera ps3eye
+  --mode pose --write` (and `--camera kinect`) solves each camera's pose
+  from the surveyed markers and prints the array's `position` and
+  `facing_deg` for `config/room.toml`; the strip path comes from
+  `ledroom calibrate --walls 8,1 --camera eye --markers
+  config/markers.survey.toml --views`. As of 2026-12-13 the Pi has no
+  `*_pose.json` and `room.toml` still holds the example path. Without
+  them the position trial and locate mode
   point at the wrong LEDs; the bearing trial is relative to the array,
   so it works without them.
 
