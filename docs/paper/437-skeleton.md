@@ -11,7 +11,8 @@ graded); video 60 (at most 10 min, a spoken demo); overall project 40
 
 ## 0. Title and one-line summary
 
-- Working title: *ledroom: a room that sees and hears where you are*.
+- Working title: *ledroom: a room that hears where you are*. (Review note: "sees"
+  overclaims; the cameras only calibrate, and nothing tracks people visually.)
 - One line: a Raspberry Pi 5 listens through two 4-mic arrays (Kinect v1,
   PS3 Eye), works out where a sound came from, and drives a 300-LED WLED
   strip over the network, with music, locate, voice and calibration modes,
@@ -26,13 +27,17 @@ Points to make, in your words:
   where people or sounds are, or what kind of sound it is.
 - Who it's for, from the proposal: a hearing-impaired user, who sees
   where a sound came from and what kind it was (a clap, a voice, music);
+  built so far: claps (flatness heuristic) and voice commands; the
+  classifier that tells the kinds apart is not wired in (§ divergences);
   and anyone who wants the ambience to follow the room.
 - Why it's IoT: sensing, edge compute on the Pi, actuation over the
   network (DDP/UDP to an ESP32 running WLED), remote control and status
   over HTTP, and headless operation under systemd.
 - What makes it new: the strip's own geometry is calibrated from
   cameras (ArUco survey), so "light the LEDs nearest the sound" is a
-  measured mapping, not a hand-typed one.
+  measured mapping, not a hand-typed one. (True of the code; the live
+  `room.toml` strip path is still a placeholder until the strip
+  calibration runs on the hardware: see the room-plan item in Results.)
 - Citations to consider: LedFX; WLED; SRP-PHAT (DiBiase 2000;
   DiBiase, Silverman & Brandstein 2001); ArUco (Garrido-Jurado et al.
   2014); OpenCV calibration (Zhang 2000); the Kinect v1 audio array.
@@ -54,11 +59,19 @@ Points to make, in your words:
   - Music bars: 40 mel-spaced bands from 80 to 7900 Hz, drawn with linear
     interpolation between band centers and a continuous hue, so the strip
     reads as one frequency axis instead of 7 blocks.
-  - Each bar scales to its own recent peak (30 dB range) above a tracked
+  - Each bar scales to its own recent peak (12 dB range; drawn brightness
+    = level², `gate_range_db`, `music_gamma` in `config.py`) above a tracked
     noise floor, but its full scale may sit at most 12 dB below the loudest
     bar's. Without that cap an overtone 30 dB under its note lit at full
     brightness (pure-sine test: 1.00), so every note also lit the octaves
     above it; with it the overtone reads 0.4 [tests/test_band_cap.py].
+  - Range and gamma, tested on a recording (Musopen, *In the Hall of the
+    Mountain King*, public domain, 100–130 s rendered offline through the
+    same pipeline): at 30 dB and linear brightness 79% of LEDs sat above
+    half at all times, a near-static rainbow; at 12 dB and level² 18% do,
+    and single notes and the rhythm show as separate blobs. Mean lit 0.68
+    → 0.23. unverified: through the speaker, room and mic. Before/after
+    images: worth a figure.
   - Clap = onset (spectral flux > 3× its running median) whose block has
     flatness ≥ 0.45. An idle room on the Pi peaks at 0.32–0.37, which sat
     above the first cutoff (0.35) and flashed on every beat. unverified: a
@@ -117,7 +130,7 @@ Points to make, in your words:
 | Wall panel | Inland 3.5" SPI touchscreen (ILI9486 + XPT2046), kernel DRM `ili9486` driver via the `piscreen` overlay, Chromium kiosk from labwc autostart | Local control without a phone; no vendor driver scripts |
 | Vision | OpenCV ArUco/ChArUco; libfreenect Kinect bridge (shared memory) | Calibration and depth |
 | Voice | Vosk small-en model | Offline, runs on the Pi |
-| Tests | ~496 tests on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
+| Tests | 499 tests (`pytest --collect-only`, 2026-12-13) on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
 
 - Networking (course material: ARP, DHCP, the link layer below IP): we
   could not set a DHCP reservation, so the WLED moved (.252, then .4).
@@ -195,7 +208,8 @@ Measured (the source of each number is in brackets):
   - unresolved conflicts to report honestly: id 15 (y +5.5 cm), id 3
     (z +4.5 cm), id 2 (y −3.2 cm), id 19 never seen. The report marks
     every marker "needs more views" (σ over 2 cm or view spread under
-    20°).
+    20°). Say both: the cross-validated 1.5 cm is what the solve achieved;
+    the flag is the survey's own strict threshold for re-filming.
 - Room plan figure: `python3 scripts/room-plan plan.png` on the Pi draws
   the solved markers, walls, arrays and LED path. **Not usable yet:** the
   array positions and LED path in `config/room.toml` are still the
