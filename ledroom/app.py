@@ -210,6 +210,7 @@ class App:
             attack_s=a.gate_attack_s,
             release_s=a.gate_release_s,
             bg_smooth_s=a.gate_bg_smooth_s,
+            cross_band_db=a.gate_cross_band_db,
         )
         self._onsets = features.OnsetDetector(cfg.audio.rate, threshold=a.onset_threshold)
         self._peaks = peaks.PeakDetector(cfg.audio.rate, cfg.audio.block)

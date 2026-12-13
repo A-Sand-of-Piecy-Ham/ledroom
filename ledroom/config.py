@@ -98,6 +98,9 @@ class AudioConfig:
     gate_attack_s: float = 0.03
     gate_release_s: float = 0.15
     gate_bg_smooth_s: float = 0.5
+    # A bar's full scale sits at most this far below the loudest bar's recent peak,
+    # so overtones show at their real level instead of at full brightness.
+    gate_cross_band_db: float = 12.0
     # An onset whose block is at least this flat is a clap: the white flash fires and the
     # music bars hold ~120 ms. Other onsets (beats, speech) do nothing. 0.45, not 0.35: on
     # 2026-12-13 an idle room read flatness_peak 0.32-0.37 on the Pi, so 0.35 passed room
