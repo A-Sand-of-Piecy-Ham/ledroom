@@ -289,3 +289,14 @@ estimate = "90k, 40 calls"   # M11-sized geometry plus a hardware path
 stub_tag = "M17"
 test = ["uv run pytest -q --tb=short tests/test_m17_stripfit.py tests/test_m11_calib.py tests/test_m6_app.py tests/test_m7_api.py"]
 status = "done"
+
+[[milestone]]
+id = "M18"
+what = "Gray-code views: calibrate the strip from several camera spots, every LED lit at once"
+needs = ["M17"]
+tier = "T2"
+effort = "medium"
+value = 1
+estimate = "80k, 30 calls"
+test = ["uv run pytest -q --tb=short tests/test_m18_graycode.py tests/test_m17*.py"]
+status = "done"

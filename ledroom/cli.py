@@ -81,6 +81,8 @@ def _calibrate(args) -> int:
         if len(walls) != 2 or (z_range is not None and len(z_range) != 2):
             print("--walls takes two marker ids like 8,1; --z-range two heights like 2.1,2.6")
             return 2
+        if args.views:
+            from .calib import run_view_calibration as run_wall_calibration  # M18, interactive
         return run_wall_calibration(
             cfg,
             device,
@@ -127,6 +129,11 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--markers", default="config/markers.survey.toml", help="surveyed markers")
     cal.add_argument("--z-range", help="strip height bounds lo,hi in metres (default: markers')")
     cal.add_argument("--pitch", type=float, help="LED pitch in metres, if known (default: fit)")
+    cal.add_argument(
+        "--views",
+        action="store_true",
+        help="with --walls: several camera spots, every LED lit at once (Gray code), pooled fit",
+    )
     cal.add_argument("--out", default="config/led_map.json")
     cal.add_argument("--level", type=int, default=80, help="test LED brightness 0..255")
     cal.set_defaults(fn=_calibrate)
