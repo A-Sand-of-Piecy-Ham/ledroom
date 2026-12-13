@@ -320,17 +320,20 @@ def tag_pose(corners: np.ndarray, side: float, K, dist):
     return (rvec, tvec.reshape(3)) if ok else None
 
 
-def corner_depths(depth_mm: np.ndarray, corners: np.ndarray) -> np.ndarray:
-    """Depth in metres at each corner (median of the non-zero pixels in a 5x5 window), 0 = none."""
-    out = np.zeros(4)
-    h, w = depth_mm.shape
-    for k, (x, y) in enumerate(corners):
-        xi, yi = int(round(x)), int(round(y))
-        win = depth_mm[max(yi - 2, 0) : min(yi + 3, h), max(xi - 2, 0) : min(xi + 3, w)]
-        win = win[win > 0]
-        if win.size >= 5:
-            out[k] = float(np.median(win)) / 1000.0
-    return out
+def plane_depths(depth_mm: np.ndarray, room: dict, K, dist) -> tuple[dict, dict]:
+    """Corner depths (m) and plane-fit statistics per marker, by a plane fit over its interior.
+
+    Markers with too little valid depth are left out (see survey.marker_plane_depths).
+    """
+    dep, info = {}, {}
+    for i, c in room.items():
+        fit = survey.marker_plane_depths(depth_mm, c, K, dist)
+        if fit is not None:
+            dep[i] = fit.depths
+            info[i] = {
+                "valid": fit.n_pixels, "inliers": fit.n_inliers, "rms_mm": fit.rms_m * 1000.0,
+            }  # fmt: skip
+    return dep, info
 
 
 def draw(img, det, sizes, K, dist, lines: list[str]):
@@ -403,6 +406,9 @@ class SurveyMode(Mode):
                     {int(i): np.array(v) for i, v in d["depth"].items()}
                     if d.get("depth")
                     else None,
+                    {int(i): v for i, v in d["depth_info"].items()} if d.get("depth_info") else None,
+                    d.get("image"),
+                    d.get("depth_png"),
                 )
             )
             if d["camera"] not in self.cams:
@@ -421,6 +427,9 @@ class SurveyMode(Mode):
                 "camera": f.camera,
                 "corners": {str(i): c.tolist() for i, c in f.corners.items()},
                 "depth": {str(i): v.tolist() for i, v in f.depth.items()} if f.depth else None,
+                "depth_info": {str(i): v for i, v in f.depth_info.items()} if f.depth_info else None,
+                "image": f.image,
+                "depth_png": f.depth_png,
             }
             for f in self.frames
         ]
@@ -441,10 +450,12 @@ class SurveyMode(Mode):
     def step(self, img, det, depth):
         room = {i: np.asarray(c, float) for i, c in det.items() if i in self.spec.markers}
         if len(room) >= 2 and self._novel(room):
-            dep = (
-                {i: corner_depths(depth, c) for i, c in room.items()} if depth is not None else None
+            dep, info = (
+                plane_depths(depth, room, self.intr.K, self.intr.dist)
+                if depth is not None
+                else (None, None)
             )
-            self.frames.append(survey.Frame(self.name, room, dep))
+            self.frames.append(survey.Frame(self.name, room, dep or None, info or None))
             self.since += 1
             self._save_keyframes()
             if self.since >= self.args.every and self.busy.acquire(blocking=False):

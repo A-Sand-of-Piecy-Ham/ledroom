@@ -50,6 +50,126 @@ def depth_sigma(d: np.ndarray | float) -> np.ndarray | float:
     return 0.01 + 0.003 * np.square(d)
 
 
+# --- depth at a marker: robust plane fit over its interior --------------------------------
+
+PLANE_SHRINK = 0.85  # the polygon used is the marker quad scaled by this about its centre
+PLANE_MIN_PIXELS = 30  # valid depth pixels needed inside the shrunk quad
+PLANE_INLIER_SIGMAS = 2.0  # inlier band, in units of depth_sigma at the marker's median depth
+
+
+@dataclass(frozen=True)
+class PlaneFit:
+    """A marker's depth plane: corner depths plus how good the fit was."""
+
+    depths: np.ndarray  # (4,) metres along the optical axis at the corners; 0 = ray misses plane
+    n_pixels: int  # valid depth pixels inside the shrunk polygon
+    n_inliers: int
+    rms_m: float  # RMS distance of the inliers from the plane
+    normal: np.ndarray  # unit normal in the camera frame, pointing at the camera
+
+
+def _normalised(K: np.ndarray, dist: np.ndarray | None, pix: np.ndarray) -> np.ndarray:
+    """Normalised image coordinates (x/z, y/z) of pixels (n, 2); cv2 only when distorted."""
+    pix = np.asarray(pix, dtype=np.float64).reshape(-1, 2)
+    if dist is not None and np.any(dist):
+        import cv2
+
+        out = cv2.undistortPoints(pix.reshape(-1, 1, 2), K, np.asarray(dist, float))
+        return out.reshape(-1, 2)
+    return np.column_stack([(pix[:, 0] - K[0, 2]) / K[0, 0], (pix[:, 1] - K[1, 2]) / K[1, 1]])
+
+
+def _pixels_in_quad(quad: np.ndarray, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """(xs, ys) of the integer pixels whose centres lie inside the convex quad (4, 2)."""
+    h, w = shape
+    x0, y0 = np.maximum(np.floor(quad.min(axis=0)).astype(int), 0)
+    x1 = min(int(np.ceil(quad[:, 0].max())) + 1, w)
+    y1 = min(int(np.ceil(quad[:, 1].max())) + 1, h)
+    if x1 <= x0 or y1 <= y0:
+        return np.zeros(0, int), np.zeros(0, int)
+    ys, xs = np.mgrid[y0:y1, x0:x1]
+    area = 0.5 * np.sum(quad[:, 0] * np.roll(quad[:, 1], -1) - np.roll(quad[:, 0], -1) * quad[:, 1])
+    sign = 1.0 if area >= 0 else -1.0
+    inside = np.ones(xs.shape, bool)
+    for k in range(4):
+        a, b = quad[k], quad[(k + 1) % 4]
+        cross = (b[0] - a[0]) * (ys - a[1]) - (b[1] - a[1]) * (xs - a[0])
+        inside &= cross * sign >= 0
+    return xs[inside], ys[inside]
+
+
+def _fit_plane_svd(P: np.ndarray) -> tuple[np.ndarray, float]:
+    """Total-least-squares plane n . X = c through points (n, 3); n unit, c >= 0."""
+    mean = P.mean(axis=0)
+    n = np.linalg.svd(P - mean, full_matrices=False)[2][-1]
+    c = float(n @ mean)
+    if c < 0:
+        n, c = -n, -c
+    return n, c
+
+
+def marker_plane_depths(
+    depth_mm: np.ndarray,
+    corners: np.ndarray,
+    K: np.ndarray,
+    dist: np.ndarray | None = None,
+    *,
+    shrink: float = PLANE_SHRINK,
+    min_pixels: int = PLANE_MIN_PIXELS,
+    seed: int = 0,
+) -> PlaneFit | None:
+    """Depth at a marker's four corners from a plane fitted to its whole interior.
+
+    Takes the registered depth (uint16 mm, 0 = none) inside the marker quad shrunk to
+    ``shrink`` about its centre, back-projects those pixels with the RGB camera's
+    intrinsics, fits a plane by RANSAC (3-point samples, inlier band ``PLANE_INLIER_SIGMAS``
+    times ``depth_sigma``) refined by total least squares, and intersects the rays through the
+    four (undistorted) corners with it. A marker is a flat sheet, so this averages the depth
+    noise over hundreds of pixels instead of reading 25 pixels at each corner, and it does not
+    depend on the corner pixel being registered exactly. None when fewer than ``min_pixels``
+    pixels carry depth or fewer than half of them agree on a plane.
+    """
+    corners = np.asarray(corners, dtype=np.float64).reshape(4, 2)
+    quad = corners.mean(axis=0) + shrink * (corners - corners.mean(axis=0))
+    xs, ys = _pixels_in_quad(quad, depth_mm.shape)
+    z = depth_mm[ys, xs].astype(np.float64) / 1000.0
+    ok = z > 0
+    xs, ys, z = xs[ok], ys[ok], z[ok]
+    if len(z) < min_pixels:
+        return None
+    xy = _normalised(K, dist, np.column_stack([xs, ys]))
+    P = np.column_stack([xy * z[:, None], z])
+    band = PLANE_INLIER_SIGMAS * float(depth_sigma(float(np.median(z))))
+    rng = np.random.default_rng(seed)
+    best = np.zeros(len(z), bool)
+    for _ in range(80):
+        s = P[rng.choice(len(z), 3, replace=False)]
+        n = np.cross(s[1] - s[0], s[2] - s[0])
+        nn = np.linalg.norm(n)
+        if nn < 1e-12:
+            continue
+        n /= nn
+        inl = np.abs((P - s[0]) @ n) < band
+        if inl.sum() > best.sum():
+            best = inl
+    if best.sum() < 3:
+        return None
+    n, c = _fit_plane_svd(P[best])
+    for _ in range(2):  # re-collect the inliers around the refined plane
+        inl = np.abs(P @ n - c) < band
+        if inl.sum() < 3:
+            break
+        best = inl
+        n, c = _fit_plane_svd(P[best])
+    if best.sum() < max(20, len(z) // 2):
+        return None
+    rms = float(np.sqrt(np.mean((P[best] @ n - c) ** 2)))
+    rays = np.column_stack([_normalised(K, dist, corners), np.ones(4)])
+    den = rays @ n
+    depths = np.where(den > 0.05, c / np.where(den > 0.05, den, 1.0), 0.0)
+    return PlaneFit(depths, int(len(z)), int(best.sum()), rms, n)
+
+
 # --- the owner's constraints ----------------------------------------------------------
 
 
@@ -132,6 +252,11 @@ class Frame:
     camera: str
     corners: dict[int, np.ndarray]  # id -> (4, 2), TL TR BR BL
     depth: dict[int, np.ndarray] | None = None  # id -> (4,) metres along the optical axis; 0 = none
+    depth_info: dict[int, dict] | None = (
+        None  # id -> {"valid", "inliers", "rms_mm"} of the plane fit
+    )
+    image: str | None = None  # archived keyframe JPEG, relative to the config directory
+    depth_png: str | None = None  # archived 16-bit depth PNG (mm), same base
 
 
 @dataclass
