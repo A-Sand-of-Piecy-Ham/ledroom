@@ -1385,6 +1385,101 @@ def cross_validate(
     )
 
 
+CLUSTER_M = 0.3  # keyframes of one camera within this distance count as one camera position
+
+
+@dataclass
+class BootstrapResult:
+    """Cluster bootstrap of the survey: how much marker centres move when whole camera
+    positions are resampled."""
+
+    n_requested: int
+    n_ok: int  # replicates that solved
+    clusters: int  # camera-position clusters in the data
+    lo: dict[int, tuple[float, float, float]]  # 2.5th percentile of the centre, per axis
+    hi: dict[int, tuple[float, float, float]]  # 97.5th percentile
+    half_m: dict[int, tuple[float, float, float]]  # (hi - lo) / 2, per axis: the 95% interval
+
+
+def camera_clusters(frames: list[Frame], poses, radius_m: float = CLUSTER_M) -> list[list[int]]:
+    """Group frame indices by camera and position: keyframes from one spot share errors
+    (lens, depth bias, the person's wobble), so they are not independent samples.
+
+    ``poses`` is ``SurveyResult.frame_poses``; a frame without one is a cluster of its own.
+    """
+    groups: list[tuple[str, np.ndarray | None, list[int]]] = []
+    for k, fr in enumerate(frames):
+        pos = None if poses[k] is None else -poses[k][0].T @ poses[k][1]
+        for name, centre, members in groups:
+            if (
+                name == fr.camera
+                and pos is not None
+                and centre is not None
+                and np.linalg.norm(pos - centre) < radius_m
+            ):
+                members.append(k)
+                break
+        else:
+            groups.append((fr.camera, pos, [k]))
+    return [g[2] for g in groups]
+
+
+def bootstrap_survey(
+    spec: SurveySpec,
+    cameras: dict[str, Camera],
+    frames: list[Frame],
+    n: int,
+    *,
+    seed: int = 0,
+    base: SurveyResult | None = None,
+    **solve_kw,
+) -> BootstrapResult | None:
+    """Resample whole camera-position clusters with replacement ``n`` times and solve each.
+
+    The 95% interval of each marker centre is the 2.5 to 97.5 percentile of the replicates in
+    which it was seen. Outlier gating is not repeated in the replicates (cost); pass the
+    frames you want gated already. Returns None when the data has fewer than 2 clusters.
+    """
+    base = base or solve_survey(spec, cameras, frames, **solve_kw)
+    groups = camera_clusters(frames, base.frame_poses)
+    if len(groups) < 2:
+        return None
+    rng = np.random.default_rng(seed)
+    cen: dict[int, list[tuple[float, float, float]]] = {}
+    ok = 0
+    for _ in range(n):
+        pick = rng.integers(0, len(groups), len(groups))
+        sample = [frames[k] for g in pick for k in groups[g]]
+        try:
+            res = _solve_once(spec, cameras, sample, **solve_kw)
+        except ValueError:
+            continue
+        ok += 1
+        for i, m in res.markers.items():
+            cen.setdefault(i, []).append(m.center)
+    lo, hi, half = {}, {}, {}
+    for i, c in cen.items():
+        if len(c) < max(3, ok // 4):  # seen in too few replicates for an interval
+            continue
+        a = np.percentile(np.array(c), [2.5, 97.5], axis=0)
+        lo[i], hi[i] = tuple(map(float, a[0])), tuple(map(float, a[1]))
+        half[i] = tuple(float(x) for x in (a[1] - a[0]) / 2)
+    return BootstrapResult(n, ok, len(groups), lo, hi, half)
+
+
+def format_bootstrap(b: BootstrapResult | None) -> list[str]:
+    """Report lines for ``bootstrap_survey``."""
+    if b is None:
+        return ["  bootstrap: needs at least two camera positions"]
+    lines = [
+        f"  bootstrap over {b.clusters} camera positions, {b.n_ok}/{b.n_requested} replicates "
+        "solved; 95% interval (cm):"
+    ]
+    for i, h in sorted(b.half_m.items()):
+        lines.append(f"    id {i:2d}  +-({h[0] * 100:.1f}, {h[1] * 100:.1f}, {h[2] * 100:.1f})")
+    return lines
+
+
 def format_cv(cv: CVResult) -> list[str]:
     lines = [
         f"cross-validation, {cv.k} folds: held-out reprojection rms {cv.heldout_rms_px:.2f} px "
@@ -1488,6 +1583,7 @@ def resolve(
     cv_folds: int = 0,
     use_depth: bool = True,
     keyframes: Path | None = None,
+    bootstrap: int = 0,
 ) -> tuple[list[str], SurveyResult | None]:
     """Re-detect markers in the archived keyframe images and solve again (report lines, result).
 
@@ -1549,7 +1645,12 @@ def resolve(
                 if use_depth and d.get("depth")
                 else None
             )
-            frames.append(Frame(name, corners, dep))
+            sig = (
+                {int(i): np.array(v) for i, v in d["sigma_px"].items()}
+                if d.get("sigma_px")
+                else None
+            )
+            frames.append(Frame(name, corners, dep, sigma_px=sig, n_avg=d.get("n_avg", 1)))
     notes.append(
         f"{len(frames)} keyframes: {redetected} re-detected from images, {fallback} from stored "
         f"corners; depth {'on' if use_depth else 'off'}"
@@ -1563,6 +1664,18 @@ def resolve(
     if cv_folds:
         cv = cross_validate(spec, cams, frames, cv_folds, use_depth=use_depth, depth_bias=use_depth)
         lines += format_cv(cv)
+    if bootstrap:
+        lines += format_bootstrap(
+            bootstrap_survey(
+                spec,
+                cams,
+                frames,
+                bootstrap,
+                base=result,
+                use_depth=use_depth,
+                depth_bias=use_depth,
+            )
+        )
     return lines, result
 
 
@@ -1582,6 +1695,13 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--cv", type=int, default=0, metavar="K", help="K-fold cross-validation")
     rs.add_argument("--no-depth", action="store_true", help="ignore the archived depth")
     rs.add_argument(
+        "--bootstrap",
+        type=int,
+        default=100,
+        metavar="N",
+        help="N cluster-bootstrap replicates for 95%% intervals (0 = off; default 100)",
+    )
+    rs.add_argument(
         "--out", type=Path, help="report text file (default: <config>/survey_report.txt)"
     )
     rs.add_argument("--write", action="store_true", help="also write <config>/markers.survey.toml")
@@ -1592,6 +1712,7 @@ def main(argv: list[str] | None = None) -> int:
         intrinsics_dir=args.intrinsics_dir,
         cv_folds=args.cv,
         use_depth=not args.no_depth,
+        bootstrap=args.bootstrap,
     )
     print("\n".join(lines))
     out = args.out or args.config / "survey_report.txt"

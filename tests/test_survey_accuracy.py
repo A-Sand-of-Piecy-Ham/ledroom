@@ -500,3 +500,24 @@ def test_weak_marker_seen_once_is_flagged():
     res = survey.solve_survey(spec, ts.CAMS, ts.make_frames(1, single_17=True), outlier_rounds=1)
     assert res.weak == [17] and "WEAK" in "\n".join(survey.format_report(res))
     assert res.variance_factor >= 1.0
+
+
+# --- F. honest uncertainty ------------------------------------------------------------------
+
+
+def test_cluster_bootstrap_resamples_positions_and_gives_intervals():
+    spec = survey.load_survey(ts.EXAMPLE)
+    frames = ts.make_frames(4, per_cam=12)
+    base = survey.solve_survey(spec, ts.CAMS, frames)
+    groups = survey.camera_clusters(frames, base.frame_poses)
+    assert sorted(k for g in groups for k in g) == list(range(len(frames)))
+    # the same spot filmed twice is one cluster
+    twice = frames + [frames[0]]
+    p2 = base.frame_poses + [base.frame_poses[0]]
+    assert any(len(g) >= 2 for g in survey.camera_clusters(twice, p2))
+    b = survey.bootstrap_survey(spec, ts.CAMS, frames, 6, base=base)
+    assert b is not None and b.n_ok >= 4 and b.half_m
+    assert all(0 < max(h) < 0.5 for h in b.half_m.values())
+    assert any("95%" in line for line in survey.format_bootstrap(b))
+    one = survey.bootstrap_survey(spec, ts.CAMS, frames[:1], 3)
+    assert one is None
