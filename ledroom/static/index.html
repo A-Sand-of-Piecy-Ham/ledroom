@@ -54,7 +54,9 @@ async function loadConfig() {
     b.onclick = () => setMode(m);
     $("modes").appendChild(b);
   }
-  const pts = cfg.leds.path.concat(cfg.arrays.map((a) => a.position));
+  // leds.xy (the camera map when set) is where the effects put the LEDs; path is the fallback.
+  const strip = cfg.leds.xy ?? cfg.leds.path;
+  const pts = strip.concat(cfg.arrays.map((a) => a.position));
   const pad = 1.0;
   const x0 = Math.min(...pts.map((p) => p[0])) - pad;
   const x1 = Math.max(...pts.map((p) => p[0])) + pad;
@@ -64,7 +66,7 @@ async function loadConfig() {
   $("room").setAttribute("viewBox", `${x0} ${-y1} ${x1 - x0} ${y1 - y0}`);
   const g = $("scene");
   g.appendChild(el("polyline", {
-    points: cfg.leds.path.map((p) => p.join(",")).join(" "),
+    points: strip.map((p) => p.join(",")).join(" "),
     fill: "none", stroke: "#f5d06f", "stroke-width": 0.08,
   }));
   for (const a of cfg.arrays) {

@@ -38,7 +38,7 @@ MODES = (
 
 # Locate-mode colours: the spotlight and what it fades into, and the idle glow.
 _SPOT_COLOR = (255, 200, 120)
-_SPOT_BACKGROUND = (0, 0, 20)
+_SPOT_BACKGROUND = (0, 0, 0)  # was (0, 0, 20): 300 dim-blue LEDs read as "all on" (2026-12-13)
 _SPOT_WIDTH_M = 0.6
 _IDLE_COLOR = (20, 40, 120)
 _BOTH_SPECTRUM_SCALE = 0.3
@@ -657,6 +657,7 @@ def run_service(config_path: str, replay: str | None = None) -> int:
             app.set_mode,
             trigger_hal=app.trigger_hal,
             events=events,
+            led_xy=app.led_xy,
         )
     except (OSError, LookupError, ValueError) as e:
         print(f"ledroom run: {e}", file=sys.stderr)
@@ -706,6 +707,16 @@ def _unbuilt(n: int) -> np.ndarray:
     return np.zeros((n, 3), np.uint8)
 
 
+def _nearest_led(led_xy: np.ndarray, position) -> tuple[float, float]:
+    """The LED closest to a room point. The strip runs along the walls, so a talker
+    mid-room is 1.5 m or more from every LED and a spotlight centred on them would
+    light nothing past a few percent; centring it on the nearest LED lights the
+    wall beside them at full colour."""
+    xy = np.asarray(led_xy, dtype=float)
+    i = int(np.argmin(np.sum((xy - np.asarray(position, dtype=float)) ** 2, axis=1)))
+    return float(xy[i, 0]), float(xy[i, 1])
+
+
 def render(
     mode: str,
     t: float,
@@ -744,11 +755,15 @@ def render(
     if mode == "locate":
         if position is None:
             return effects.breathe(n, t, _IDLE_COLOR)
-        return effects.spotlight(led_xy, position, _SPOT_WIDTH_M, _SPOT_COLOR, _SPOT_BACKGROUND)
+        return effects.spotlight(
+            led_xy, _nearest_led(led_xy, position), _SPOT_WIDTH_M, _SPOT_COLOR, _SPOT_BACKGROUND
+        )
     if mode == "both":
         base = np.round(effects.spectrum_smooth(levels, n) * _BOTH_SPECTRUM_SCALE).astype(np.uint16)
         if position is not None:
-            spot = effects.spotlight(led_xy, position, _SPOT_WIDTH_M, _SPOT_COLOR, (0, 0, 0))
+            spot = effects.spotlight(
+                led_xy, _nearest_led(led_xy, position), _SPOT_WIDTH_M, _SPOT_COLOR, (0, 0, 0)
+            )
             base = np.minimum(base + spot, 255)
         return base.astype(np.uint8)
     if mode == "markers":
