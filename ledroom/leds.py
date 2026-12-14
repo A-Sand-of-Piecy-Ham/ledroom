@@ -1,4 +1,4 @@
-"""Colour, strip geometry and the current cap. Stubs for M1."""
+"""Colour, strip geometry and the current cap."""
 
 from __future__ import annotations
 

@@ -48,6 +48,8 @@ class Wall:
 
 @dataclass(frozen=True)
 class StripModel:
+    """The strip's shape: two walls meeting at a corner, at one height z (see module doc)."""
+
     wall_a: Wall
     wall_b: Wall
     z: float
@@ -58,6 +60,8 @@ class StripModel:
 
 @dataclass(frozen=True)
 class StripFit:
+    """A fitted StripModel with its reprojection error and how many LEDs it was fitted to."""
+
     model: StripModel
     rms_px: float  # RMS reprojection error over the inliers
     n_seen: int  # LEDs with a centroid (non-NaN rows of uv)

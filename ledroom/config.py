@@ -153,6 +153,8 @@ class ServiceConfig:
 
 @dataclass(frozen=True)
 class Config:
+    """The whole room configuration: mic arrays, LED strip, audio and the other tables."""
+
     arrays: tuple[ArrayConfig, ...]
     leds: LedConfig
     audio: AudioConfig = field(default_factory=AudioConfig)

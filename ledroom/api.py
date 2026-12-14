@@ -1,4 +1,4 @@
-"""HTTP status and control API with a small live dashboard. Stubs for M7.
+"""HTTP status and control API with a small live dashboard.
 
 Standard library only (http.server), so the Pi needs nothing extra.
 

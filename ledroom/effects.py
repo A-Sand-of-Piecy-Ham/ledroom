@@ -1,7 +1,7 @@
 """Effects: pure functions that return one (N, 3) uint8 frame.
 
 No effect keeps state or reads the clock; the app passes t and features in.
-`markers` is implemented in the frame (M0); the rest are stubs for M1.
+Every effect is built except `hue_wash` (M12, still a stub).
 """
 
 from __future__ import annotations

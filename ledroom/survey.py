@@ -250,6 +250,8 @@ _CORNER_LINES: dict[str, tuple[tuple[str, int], ...]] = {
 
 @dataclass
 class SurveySpec:
+    """What the owner states about the room (config/survey.toml): marker sizes, constraints."""
+
     size_m: float  # side of the printed black square, room markers
     source_size_m: float  # side of the source tags (ids 20-25), nominal
     shared: dict[str, float]  # shared unknowns with a starting guess
@@ -362,6 +364,8 @@ def load_survey(path: Path | str) -> SurveySpec:
 
 @dataclass(frozen=True)
 class Camera:
+    """One camera's lens model for the survey: name, K and distortion."""
+
     name: str
     K: np.ndarray  # 3x3
     dist: np.ndarray  # distortion coefficients (zeros for none)
@@ -458,6 +462,8 @@ class StillGate:
 
 @dataclass
 class SurveyResult:
+    """The solved survey: marker positions, shared unknowns with their sigmas, and fit quality."""
+
     markers: dict[int, Marker]
     shared: dict[str, float]
     shared_sigma: dict[str, float]
@@ -1755,6 +1761,8 @@ def _check_lines(result: SurveyResult) -> list[str]:
 
 @dataclass
 class CVResult:
+    """K-fold cross-validation of the survey: error on frames held out of the solve."""
+
     k: int
     heldout_rms_px: float  # over the corners of held-out frames, pose fitted to the solved markers
     heldout_corners: int
@@ -1945,6 +1953,7 @@ def format_bootstrap(b: BootstrapResult | None) -> list[str]:
 
 
 def format_cv(cv: CVResult) -> list[str]:
+    """Report lines for a cross-validation result."""
     lines = [
         f"cross-validation, {cv.k} folds: held-out reprojection rms {cv.heldout_rms_px:.2f} px "
         f"over {cv.heldout_corners} corners"
@@ -1986,6 +1995,7 @@ def compare_markers(
 
 
 def format_comparison(diffs, only_a, only_b) -> list[str]:
+    """Report lines comparing two solved surveys: per-marker offsets, and ids found in only one."""
     lines = ["  id    dx     dy     dz    3-d (cm)"]
     for i, d in sorted(diffs.items()):
         lines.append(
@@ -2544,6 +2554,7 @@ def resolve(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point of the survey module; returns the process exit code."""
     import argparse
 
     from ledroom import camcal

@@ -104,6 +104,7 @@ def _classify(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """The `ledroom <group> <command>` parser; each command sets `fn` to its handler."""
     p = argparse.ArgumentParser(prog="ledroom")
     p.add_argument("--config", default=DEFAULT_CONFIG)
     sub = p.add_subparsers(dest="group", required=True)
@@ -150,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse `argv` and run the chosen command; returns the process exit code."""
     args = build_parser().parse_args(argv)
     return args.fn(args)
 
