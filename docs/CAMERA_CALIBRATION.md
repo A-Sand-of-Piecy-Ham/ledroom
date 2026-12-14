@@ -207,7 +207,7 @@ Tape the ChArUco print to something flat. Hold it in front of the camera at diff
 distances and tilts:
 
     python3 -m ledroom.camcal intrinsics --device /dev/video41 --name kinect
-    python3 -m ledroom.camcal intrinsics --device /dev/video9 --name eye
+    python3 -m ledroom.camcal intrinsics --device /dev/v4l/by-id/usb-OmniVision_Technologies__Inc._USB_Camera-B4.09.24.1-video-index0 --name eye
 
 Fit guards (added after degenerate fits on the Pi: PS3 Eye fx 982 = 36 deg, k3 -12; Kinect
 k1 0.36, k3 1.57): k3 is held at 0 (`--free-k3` fits it). After each kept view it prints what
