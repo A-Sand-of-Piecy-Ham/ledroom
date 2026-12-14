@@ -79,6 +79,9 @@ def make_server(
                     after = int(parse_qs(urlsplit(self.path).query)["after"][0])
                 except (KeyError, IndexError, ValueError):
                     after = events.last_id  # a new client does not replay old events
+                # Ids restart at 0 when the service restarts; a client still holding
+                # an id from before would otherwise wait until the new ids pass it.
+                after = min(after, events.last_id)
                 found = events.wait(after, event_timeout_s)
                 if found is None:
                     self._send(204, "application/json", b"")
