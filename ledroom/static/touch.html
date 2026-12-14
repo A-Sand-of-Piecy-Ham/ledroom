@@ -67,7 +67,8 @@ async function post(path, body) {
 async function load() {
   const cfg = await (await fetch("/api/config", { cache: "no-store" })).json();
   const grid = $("grid");
-  for (const m of cfg.modes) {
+  // hue (M12) and pong (M15) are unbuilt stubs: kept in the API's MODES, not offered here.
+  for (const m of cfg.modes.filter((m) => !["hue", "pong"].includes(m))) {
     const [icon, text] = LABELS[m] ?? ["•", m];
     const b = tile(icon, text, () => post("/api/mode", { mode: m }));
     b.dataset.mode = m;

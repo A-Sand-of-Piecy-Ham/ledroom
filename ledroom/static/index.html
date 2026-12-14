@@ -46,7 +46,8 @@ let cfg = null;
 
 async function loadConfig() {
   cfg = await (await fetch("/api/config", { cache: "no-store" })).json();
-  for (const m of cfg.modes) {
+  // hue (M12) and pong (M15) are unbuilt stubs: kept in the API's MODES, not offered here.
+  for (const m of cfg.modes.filter((m) => !["hue", "pong"].includes(m))) {
     const b = document.createElement("button");
     b.textContent = m;
     b.dataset.mode = m;
