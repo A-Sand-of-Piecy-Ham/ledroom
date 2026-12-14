@@ -318,8 +318,21 @@ def _api(port_url: str, body: dict | None = None) -> dict | None:
         return None
 
 
+_POSE_FRAMES = 20  # frames with markers that one pose averages over
+
+
 def _grab_pose(device: str, intr, markers, size_m: float):
-    """Open the camera as it is (automatic exposure) and return a Pose with rvec, or None."""
+    """Open the camera as it is (automatic exposure); (Pose with rvec, mean corners by
+    marker id) or None.
+
+    Collects up to _POSE_FRAMES frames, keeps those that saw the most common set of
+    known markers (the largest such set on a tie), averages each corner over them and
+    solves once. The pose is not a motion test: with the eye still, poses from
+    different marker subsets differ by up to ~8 cm (survey error; measured 2026-12-13),
+    so callers compare the returned corners instead (_corner_shift).
+    """
+    from collections import Counter
+
     import cv2
 
     from . import camcal
@@ -328,23 +341,39 @@ def _grab_pose(device: str, intr, markers, size_m: float):
     if not cap.isOpened():
         print(f"cannot open camera {device}")
         return None
+    seen: list[dict[int, np.ndarray]] = []
     try:
-        for k in range(150):
+        for k in range(200):
             ok, frame = cap.read()
             if not ok or k < 15:  # the first frames are before the exposure settles
                 continue
             det = camcal.detect_room_markers(frame)
-            if not det:
-                continue
-            try:
-                pose = camcal.solve_pose(det, markers, size_m, intr.K, intr.dist)
-            except ValueError:
-                continue
-            if pose.rvec is not None:
-                return pose
-        return None
+            det = {i: np.asarray(c, float).reshape(4, 2) for i, c in det.items() if i in markers}
+            if det:
+                seen.append(det)
+                if len(seen) >= _POSE_FRAMES:
+                    break
     finally:
         cap.release()
+    if not seen:
+        return None
+    counts = Counter(frozenset(d) for d in seen)
+    ids = max(counts, key=lambda s: (counts[s], len(s)))
+    same = [d for d in seen if frozenset(d) == ids]
+    mean = {i: np.mean([d[i] for d in same], axis=0) for i in ids}
+    try:
+        pose = camcal.solve_pose(mean, markers, size_m, intr.K, intr.dist)
+    except ValueError:
+        return None
+    return (pose, mean) if pose.rvec is not None else None
+
+
+def _corner_shift(a: dict[int, np.ndarray], b: dict[int, np.ndarray]) -> float:
+    """Mean pixel distance between the corners of markers in both a and b; inf if none."""
+    common = sorted(set(a) & set(b))
+    if not common:
+        return float("inf")
+    return float(np.mean([np.linalg.norm(a[i] - b[i], axis=1).mean() for i in common]))
 
 
 def run_wall_calibration(
@@ -378,10 +407,11 @@ def run_wall_calibration(
         print(e)
         return 1
     intr = camcal.load_intrinsics(camcal.CONFIG_DIR / "cameras" / f"{camera}.json")
-    pose = _grab_pose(device, intr, markers, size_m)
-    if pose is None:
+    grabbed = _grab_pose(device, intr, markers, size_m)
+    if grabbed is None:
         print("no pose: the camera did not see a known room marker (is it in view and lit?)")
         return 1
+    pose = grabbed[0]
     R = cv2.Rodrigues(np.array(pose.rvec))[0]
     t = np.array(pose.tvec)
     if z_range is None:
@@ -438,7 +468,7 @@ def run_wall_calibration(
 
 _AUTO_CONTROLS = ("auto_exposure=3", "gain_automatic=1", "white_balance_automatic=1")
 _DARK_SHIFT = 2.0  # mean |dark before - dark after| (gray levels) above which the camera moved
-_POSE_MAX_M, _POSE_MAX_DEG = 0.01, 0.5  # pose drift over one capture that rejects a view
+_MOVE_MAX_PX = 2.0  # mean marker-corner shift (pixels) over one capture that rejects a view
 
 
 def _send_limited(sender, cfg, rgb: np.ndarray) -> None:
@@ -546,14 +576,14 @@ def run_view_calibration(
 
     Hardware, interactive; never called by tests. Per view: Enter captures a Gray-code view
     (pose before, `capture_graycode`, pose after); a view is rejected when the dark frames
-    differ or the pose moved over 1 cm or 0.5 deg. After each capture the strip shows
+    differ or the markers moved over _MOVE_MAX_PX pixels. After each capture the strip shows
     coverage (seen LEDs dim green, unseen dim red). `q` fits all accepted views together
     and writes what run_wall_calibration writes (same 5 px rms gate). Returns 1 without
     writing when there is no view or the fit fails.
     """
     import cv2
 
-    from . import camcal, graycode, stripfit
+    from . import camcal, stripfit
     from .ddp import DdpSender
     from .netfind import led_host
 
@@ -597,27 +627,28 @@ def run_view_calibration(
                 cmd = "q"
             if cmd.strip().lower() == "q":
                 break
-            pose_a = _grab_pose(device, intr, markers, size_m)
-            if pose_a is None:
+            before = _grab_pose(device, intr, markers, size_m)
+            if before is None:
                 print("no pose: the camera did not see a known room marker; view skipped")
                 continue
+            pose_a, corners_a = before
             try:
                 uv, d0, d1 = capture_graycode(cfg, device, level, 0.12)
             except RuntimeError as e:
                 print(e)
                 continue
             _restore_auto(device)
-            pose_b = _grab_pose(device, intr, markers, size_m)
+            after = _grab_pose(device, intr, markers, size_m)
             shift = float(np.mean(np.abs(d0.astype(float) - d1.astype(float))))
-            if pose_b is None:
+            if after is None:
                 print("no pose after the capture; view rejected")
                 coverage()
                 continue
-            dm, dd = graycode.pose_shift(pose_a.rvec, pose_a.tvec, pose_b.rvec, pose_b.tvec)
-            if shift > _DARK_SHIFT or dm > _POSE_MAX_M or dd > _POSE_MAX_DEG:
+            px = _corner_shift(corners_a, after[1])
+            if shift > _DARK_SHIFT or px > _MOVE_MAX_PX:
                 print(
-                    f"camera moved (dark diff {shift:.1f}, pose {dm * 100:.1f} cm, {dd:.2f} deg); "
-                    "view rejected"
+                    f"camera moved (dark diff {shift:.1f} of {_DARK_SHIFT}, markers "
+                    f"{px:.1f} px of {_MOVE_MAX_PX}); view rejected"
                 )
                 coverage()
                 continue
