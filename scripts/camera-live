@@ -44,14 +44,15 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ledroom import camcal, survey, trackerr  # noqa: E402
+from ledroom import calib, camcal, survey, trackerr  # noqa: E402
 
 PORT = 8438
 STATUS_URL = "http://localhost:8437/api/status"
 SOURCE_IDS = range(20, 26)  # tags on the sound sources, apart from the room markers
 KINECT_LOOPBACK = "/dev/video41"  # written by kinect-bridge (video40 is motion-watch's)
 KINECT_GSPCA = "/dev/video8"  # the kernel driver's node, when the bridge is not set up
-DEVICES = {"kinect": KINECT_LOOPBACK, "ps3eye": "/dev/video9"}
+# The Eye by its stable udev name: its /dev/videoN moves between boots (video9, then video8).
+DEVICES = {"kinect": KINECT_LOOPBACK, "ps3eye": calib.EYE_DEVICE}
 BRIDGE_MAX_AGE_S = 2.0  # a depth frame older than this means the bridge is not running
 NAMES = {"kinect": "kinect", "ps3eye": "eye"}  # config/cameras/<name>.json, room.toml array
 HFOV_GUESS = {"kinect": 57.0, "eye": 75.0}  # used only when no intrinsics file exists
@@ -67,7 +68,7 @@ it on the Pi:
 
 First-time setup: scripts/setup-kinect-bridge. Back to the kernel gspca_kinect driver (no depth):
 scripts/setup-kinect-bridge --revert, then run motion-watch with --device 8. The PS3 Eye
-(/dev/video9) needs none of this.
+(/dev/v4l/by-id/...USB_Camera-B4.09.24.1...) needs none of this.
 """
 
 
