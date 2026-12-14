@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -329,14 +329,7 @@ class App:
             if not voice:
                 continue
             frames = self.sources[arr.name].latest(cfg.audio.doa_window)
-            b = doa.estimate_bearing(
-                frames,
-                arr.mic_x,
-                cfg.audio.rate,
-                cfg.audio.theta_step_deg,
-                cfg.audio.doa_fmin_hz,
-                cfg.audio.doa_fmax_hz,
-            )
+            b = _array_bearing(cfg, arr, frames)
             sharp[arr.name] = b.sharpness
             if b.sharpness >= self.min_sharpness:
                 bearings[arr.name] = locate.world_bearing(b.theta_deg, arr.facing_deg)
@@ -547,14 +540,7 @@ def run_doa_monitor(config_path: str) -> int:
             time.sleep(1.0)
             parts = []
             for a in cfg.arrays:
-                b = doa.estimate_bearing(
-                    streams[a.name].latest(cfg.audio.doa_window),
-                    a.mic_x,
-                    cfg.audio.rate,
-                    cfg.audio.theta_step_deg,
-                    cfg.audio.doa_fmin_hz,
-                    cfg.audio.doa_fmax_hz,
-                )
+                b = _array_bearing(cfg, a, streams[a.name].latest(cfg.audio.doa_window))
                 world = locate.world_bearing(b.theta_deg, a.facing_deg)
                 parts.append(
                     f"{a.name}: theta {b.theta_deg:+6.1f} world {world:+7.1f} "
@@ -705,6 +691,15 @@ def _unbuilt(n: int) -> np.ndarray:
     that every mode in MODES renders (the M6 suite loops over them). Each
     milestone replaces its call with the real effect; none may be left."""
     return np.zeros((n, 3), np.uint8)
+
+
+def _array_bearing(cfg: Config, arr, frames) -> doa.Bearing:
+    """doa.estimate_bearing with the array's own fmax and doa_scale correction."""
+    fmax = cfg.audio.doa_fmax_hz if arr.doa_fmax_hz is None else arr.doa_fmax_hz
+    b = doa.estimate_bearing(
+        frames, arr.mic_x, cfg.audio.rate, cfg.audio.theta_step_deg, cfg.audio.doa_fmin_hz, fmax
+    )
+    return replace(b, theta_deg=doa.unsquash(b.theta_deg, arr.doa_scale))
 
 
 def _nearest_led(led_xy: np.ndarray, position) -> tuple[float, float]:

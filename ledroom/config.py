@@ -28,6 +28,9 @@ class ArrayConfig:
     facing_deg: room-frame direction the array hears (its broadside, away from
         the wall it is mounted on). Its +mic_x axis points to facing_deg - 90.
     gain_db: software gain applied when samples are converted to float.
+    doa_scale: measured sin(reported) / sin(true) for this array's bearings
+        (scripts/doa-trial); doa.unsquash divides it back out. 1.0 = no correction.
+    doa_fmax_hz: this array's own upper DoA frequency, or None for audio.doa_fmax_hz.
     """
 
     name: str
@@ -37,6 +40,8 @@ class ArrayConfig:
     position: tuple[float, float]
     facing_deg: float
     gain_db: float = 0.0
+    doa_scale: float = 1.0
+    doa_fmax_hz: float | None = None
 
 
 @dataclass(frozen=True)
@@ -209,9 +214,13 @@ def parse_config(data: dict, walls=None) -> Config:
                 position=_point(a["position"], f"{key}.position", walls),
                 facing_deg=facing,
                 gain_db=float(a.get("gain_db", 0.0)),
+                doa_scale=float(a.get("doa_scale", 1.0)),
+                doa_fmax_hz=None if "doa_fmax_hz" not in a else float(a["doa_fmax_hz"]),
             )
         except KeyError as e:
             raise ValueError(f"{key}: missing {e.args[0]}") from None
+        if not 0.0 < arr.doa_scale <= 2.0:
+            raise ValueError(f"{key}.doa_scale: {arr.doa_scale} not in (0, 2]")
         if arr.dtype not in DTYPES:
             raise ValueError(f"{key}.dtype: {arr.dtype!r} not in {DTYPES}")
         if len(arr.mic_x) < 2:
