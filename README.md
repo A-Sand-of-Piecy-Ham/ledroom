@@ -4,6 +4,10 @@ Audio-reactive room LEDs with microphone-array speaker localization (CS 437
 final project). The app reads two USB microphone arrays, estimates the
 direction of a speaker, and drives a WLED strip over DDP.
 
+Using it (modes, controls, API, CLI, scripts, troubleshooting):
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md). Calibrating the room:
+[docs/CAMERA_CALIBRATION.md](docs/CAMERA_CALIBRATION.md).
+
 ## Run locally
 
     uv sync --extra capture      # capture needs sounddevice and PortAudio
