@@ -508,12 +508,37 @@ def _open_streams(cfg: Config):
     return {a.name: ArrayStream(a, cfg.audio.rate) for a in cfg.arrays}
 
 
+def _apply_camera_poses(cfg, config_path: str, log=None):
+    """cfg with each array's position and facing_deg taken from the camera pose file
+    <config dir>/cameras/<array name>_pose.json ("room_toml" block, written by
+    `camera-live --mode pose --write`) when that file exists; room.toml otherwise.
+    A file that cannot be read is skipped with a warning."""
+    import dataclasses
+    import json
+
+    log = log or (lambda m: print(m, file=sys.stderr))
+    cams = Path(config_path).resolve().parent / "cameras"
+    arrays = []
+    for a in cfg.arrays:
+        path = cams / f"{a.name}_pose.json"
+        if path.is_file():
+            try:
+                rt = json.loads(path.read_text())["room_toml"]
+                pos = tuple(float(v) for v in rt["position"])[:2]
+                a = dataclasses.replace(a, position=pos, facing_deg=float(rt["facing_deg"]))
+                log(f"ledroom: array {a.name} at {pos}, facing {a.facing_deg} (from {path.name})")
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log(f"ledroom: ignoring {path}: {type(e).__name__}: {e}")
+        arrays.append(a)
+    return dataclasses.replace(cfg, arrays=tuple(arrays))
+
+
 def run_doa_monitor(config_path: str) -> int:
     """`ledroom doa`: open every configured array live and print one line per second
     with each array's bearing and sharpness, until Ctrl-C. Returns the exit status."""
     from .config import load_config
 
-    cfg = load_config(config_path)
+    cfg = _apply_camera_poses(load_config(config_path), config_path)
     streams = _open_streams(cfg)
     try:
         for s in streams.values():
@@ -588,7 +613,7 @@ def run_service(config_path: str, replay: str | None = None) -> int:
     from .config import load_config
     from .ddp import DdpSender
 
-    cfg = load_config(config_path)
+    cfg = _apply_camera_poses(load_config(config_path), config_path)
     streams: dict = {}
     sender = None
     server = None
