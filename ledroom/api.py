@@ -43,11 +43,15 @@ def make_server(
     trigger_hal: Callable[[], None] | None = None,
     events=None,
     event_timeout_s: float = 30.0,
+    led_xy=None,
 ) -> ThreadingHTTPServer:
     """Build (not start) the server. port 0 picks a free port (tests use this).
 
     trigger_hal (App.trigger_hal) and events (voice.EventLog, or anything with
     last_id and wait(after_id, timeout_s)) switch on the two routes above.
+
+    led_xy ((count, 2) room metres, App.led_xy) adds leds.xy to /api/config so the
+    plan draws the LEDs where the effects place them (the camera map when set).
 
     set_mode raises ValueError for an unknown mode; the handler turns that into 400.
     The caller runs serve_forever() in a thread and shutdown() to stop.
@@ -62,6 +66,8 @@ def make_server(
         ],
         "leds": {"count": cfg.leds.count, "path": [list(p) for p in cfg.leds.path]},
     }
+    if led_xy is not None:
+        config_doc["leds"]["xy"] = [[round(float(x), 3), round(float(y), 3)] for x, y in led_xy]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
