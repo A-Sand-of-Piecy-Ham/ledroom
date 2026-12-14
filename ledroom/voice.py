@@ -19,6 +19,46 @@ import numpy as np
 
 PHRASE = "claude disable lights"
 REFRACTORY_S = 10.0
+MODE_REFRACTORY_S = 2.0
+
+# Spoken word -> App mode, for "claude <word> mode". Left out on purpose: hue and pong
+# (not built; selecting them does nothing), hal (has PHRASE) and external.
+VOICE_MODES: dict[str, str] = {
+    "music": "music",
+    "locate": "locate",
+    "both": "both",
+    "markers": "markers",
+    "off": "off",
+    "rainbow": "rainbow",
+    "chase": "chase",
+    "wave": "wave",
+    "bloom": "bloom",
+    "meter": "vu",
+}
+
+
+def _json_text(raw: str, key: str) -> str:
+    """raw[key] from a recognizer's JSON answer; "" when it is not JSON or not a string."""
+    try:
+        value = json.loads(raw).get(key, "")
+    except (ValueError, AttributeError):
+        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _heard(rec, pcm_int16: np.ndarray) -> str:
+    """Feed one PCM chunk to a recognizer; the normalised (lower-case, single-spaced)
+    text it heard: Result() at the end of an utterance, else the partial."""
+    if rec.AcceptWaveform(np.ascontiguousarray(pcm_int16, dtype=np.int16).tobytes()):
+        text = _json_text(rec.Result(), "text")
+    else:
+        text = _json_text(rec.PartialResult(), "partial")
+    return " ".join(text.lower().split())
+
+
+def _phrase_pattern(phrase: str) -> str:
+    """Regex source matching `phrase` as whole words."""
+    return r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
 
 
 class PhraseSpotter:
@@ -54,7 +94,7 @@ class PhraseSpotter:
         refractory_s: float = REFRACTORY_S,
     ):
         self._phrase = " ".join(phrase.lower().split())
-        self._pattern = re.compile(r"(?<!\w)" + re.escape(self._phrase) + r"(?!\w)")
+        self._pattern = re.compile(_phrase_pattern(self._phrase))
         self._clock = clock
         self._refractory_s = refractory_s
         self._last_true: float | None = None
@@ -70,23 +110,13 @@ class PhraseSpotter:
             )
         self._rec = recognizer
 
-    @staticmethod
-    def _text(raw: str, key: str) -> str:
-        try:
-            value = json.loads(raw).get(key, "")
-        except (ValueError, AttributeError):
-            return ""
-        return value if isinstance(value, str) else ""
+    _text = staticmethod(_json_text)
 
     def feed(self, pcm_int16: np.ndarray) -> bool:
         if len(pcm_int16) == 0:
             return False
         rec = self._rec
-        if rec.AcceptWaveform(np.ascontiguousarray(pcm_int16, dtype=np.int16).tobytes()):
-            text = self._text(rec.Result(), "text")
-        else:
-            text = self._text(rec.PartialResult(), "partial")
-        if not self._pattern.search(" ".join(text.lower().split())):
+        if not self._pattern.search(_heard(rec, pcm_int16)):
             return False
         rec.Reset()
         now = self._clock()
@@ -94,6 +124,62 @@ class PhraseSpotter:
             return False
         self._last_true = now
         return True
+
+
+class CommandSpotter:
+    """PhraseSpotter's job plus mode commands, from one grammar-restricted recognizer.
+
+    Grammar: PHRASE, "claude <word> mode" for each word in VOICE_MODES, and "[unk]".
+    With `recognizer` None, __init__ imports vosk (only then) and builds
+    vosk.KaldiRecognizer(vosk.Model(model_dir), rate, json.dumps(grammar)).
+    Text extraction is PhraseSpotter's (Result() at utterance end, else the partial;
+    whole words, case-insensitive).
+
+    feed(pcm_int16) -> str | None: "hal" when PHRASE is heard (at most once per
+    refractory_s), or the mode name (VOICE_MODES value) for a mode phrase (at most
+    once per MODE_REFRACTORY_S for the same command; a different command is not
+    suppressed). The recognizer is Reset() on every detection, suppressed or not (a
+    suppressed one does not restart its refractory period). None otherwise; never
+    raises on silence or empty/garbled JSON.
+    """
+
+    def __init__(
+        self,
+        model_dir: str,
+        rate: int = 16000,
+        recognizer=None,
+        clock: Callable[[], float] = time.monotonic,
+        refractory_s: float = REFRACTORY_S,
+    ):
+        self._commands = {PHRASE: ("hal", refractory_s)}
+        for word, mode in VOICE_MODES.items():
+            self._commands[f"claude {word} mode"] = (mode, MODE_REFRACTORY_S)
+        self._pattern = re.compile("|".join(_phrase_pattern(p) for p in self._commands))
+        self._clock = clock
+        self._last: dict[str, float] = {}  # command -> time it last fired
+        if recognizer is None:
+            # Imported here, never at module level: tests and imports run without vosk.
+            import vosk
+
+            grammar = json.dumps([*self._commands, "[unk]"])
+            recognizer = vosk.KaldiRecognizer(vosk.Model(model_dir), rate, grammar)
+        self._rec = recognizer
+
+    def feed(self, pcm_int16: np.ndarray) -> str | None:
+        if len(pcm_int16) == 0:
+            return None
+        rec = self._rec
+        found = self._pattern.search(_heard(rec, pcm_int16))
+        if not found:
+            return None
+        rec.Reset()
+        command, refractory_s = self._commands[found.group(0)]
+        now = self._clock()
+        last = self._last.get(command)
+        if last is not None and now - last < refractory_s:
+            return None
+        self._last[command] = now
+        return command
 
 
 class EventLog:

@@ -25,6 +25,29 @@ Logs: `journalctl -u ledroom -f`. Quick health check: `curl localhost:8437/api/s
   In locate mode any loud sound the arrays agree on moves the spotlight.
 - **Voice:** say "claude disable lights" (Vosk, offline). It runs the HAL
   sequence, then returns to the mode that was on. Ignored for 10 s after it fires.
+  Mode phrases are in [Voice commands](#voice-commands).
+
+## Voice commands
+
+Say "Claude, <word> mode" to switch the lights. Recognition is offline (Vosk) and
+restricted to these phrases, so other speech is ignored.
+
+| Say | Mode |
+|---|---|
+| "Claude, music mode" | `music` |
+| "Claude, locate mode" | `locate` |
+| "Claude, both mode" | `both` |
+| "Claude, markers mode" | `markers` |
+| "Claude, off mode" | `off` |
+| "Claude, rainbow mode" | `rainbow` |
+| "Claude, chase mode" | `chase` |
+| "Claude, wave mode" | `wave` |
+| "Claude, bloom mode" | `bloom` |
+| "Claude, meter mode" | `vu` (the VU meter) |
+
+"Claude disable lights" still plays the HAL sequence. The same command is ignored
+for 2 s after it fires (10 s for HAL); a different command works at once. `hue`
+and `pong` have no voice phrase yet.
 
 ## Modes
 
