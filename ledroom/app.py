@@ -429,15 +429,17 @@ class App:
         return None
 
     def _feed_voice(self, t: float) -> None:
-        """M14. Give the PhraseSpotter the audio that arrived since the previous
-        call (never the same sample twice, so Vosk hears a continuous stream).
+        """M14. Give the voice spotter (PhraseSpotter or CommandSpotter) the audio that
+        arrived since the previous call (never the same sample twice, so Vosk hears a
+        continuous stream).
 
         src = sources[voice_array], or the first source when there is none of
         that name. n = round((t - previous call's t) * cfg.audio.rate), clipped
         to 0..cfg.audio.rate (one second) and 0 on the first call; take
         src.latest(n)[:, 0] (nothing when n == 0), convert to int16
         (clip(x, -1, 1) * 32767), and pass it to self.voice.feed. When that
-        returns True call self.trigger_hal(). An exception from feed is printed
+        returns True or "hal" call self.trigger_hal(); when it returns a name in MODES
+        call self.set_mode(name). An exception from feed is printed
         to stderr once a second at most and swallowed (the strip stays alive).
         """
         prev, self._voice_last_t = self._voice_last_t, t
@@ -449,15 +451,17 @@ class App:
         try:
             x = np.asarray(src.latest(n))[:, 0]
             pcm = np.rint(np.clip(x, -1.0, 1.0) * 32767).astype(np.int16)
-            fired = bool(self.voice.feed(pcm))
+            heard = self.voice.feed(pcm)
         except Exception:  # the strip must stay alive whatever the recognizer does
             last = getattr(self, "_voice_err_t", None)
             if last is None or t - last >= 1.0:
                 self._voice_err_t = t
                 traceback.print_exc(file=sys.stderr)
             return
-        if fired:
+        if heard is True or heard == "hal":
             self.trigger_hal()
+        elif isinstance(heard, str) and heard in MODES:
+            self.set_mode(heard)
 
     def _pong_tick(self, t: float, dt: float) -> pong.PongState:
         """M15. One game frame; returns the state for render. On the first call in
@@ -557,17 +561,18 @@ def _voice_settings(config_path: str) -> tuple[str, str]:
 
 
 def _build_voice(config_path: str, rate: int, log=None):
-    """A PhraseSpotter, or None when the model dir is absent or vosk/model load
-    fails (a warning goes to stderr). Voice must never stop the lights."""
+    """A CommandSpotter (HAL phrase plus mode commands), or None when the model dir is
+    absent or vosk/model load fails (a warning goes to stderr). Voice must never stop
+    the lights."""
     log = log or (lambda m: print(m, file=sys.stderr))
     try:
         model_dir, _ = _voice_settings(config_path)
         if not Path(model_dir).is_dir():
             log(f"ledroom run: voice off, no model at {model_dir}")
             return None
-        from .voice import PhraseSpotter
+        from .voice import CommandSpotter
 
-        return PhraseSpotter(model_dir, rate=rate)
+        return CommandSpotter(model_dir, rate=rate)
     except Exception as e:  # vosk missing, bad model, bad [voice] table
         log(f"ledroom run: voice off ({type(e).__name__}: {e})")
         return None
