@@ -138,6 +138,22 @@ Points to make, in your words:
 | Voice | Vosk small-en model | Offline, runs on the Pi |
 | Tests | 499 tests (`pytest --collect-only`, 2026-12-13) on synthetic signals (`ledroom/sim.py`), `scripts/check` per milestone | No test needs the hardware |
 
+Tools built for the project (full list and usage in `docs/USER_GUIDE.md`;
+cite it in the paper as the repo's user guide):
+
+| Tool | What it does | Why it belongs in the writeup |
+|---|---|---|
+| `ledroom run` (systemd service) | Capture → SRP-PHAT + features → effects → current cap → DDP, 40 fps; HTTP API on 8437 | The system itself |
+| Phone dashboard (`/`) and wall panel (`/touch`) | Mode control and live status over the HTTP API | The IoT control surface |
+| `scripts/camera-live` | ArUco survey (bundle-adjusted, Kinect depth priors), camera pose → mic-array position, source-tag tracking for ground truth | How the room is measured without a tape |
+| `ledroom calibrate --walls --views` | Handheld Gray-code strip mapping from several views (M18) | How each LED's room position is found |
+| `scripts/doa-trial` | Bearing and position error against the live service | Produces the Results numbers |
+| `ledroom/netfind.py` | Finds the WLED by MAC through ARP | The networking story (DHCP, ARP, CGNAT) |
+| `scripts/kinect-bridge` | One process owns the Kinect camera; colour via v4l2loopback, depth via shared memory | Lets the survey, motion-watch and calibration share one camera |
+| `scripts/motion-watch` | Sleeps the lights after 10 min still; wakes or plays HAL on motion | Second sensor-driven behaviour |
+| `scripts/room-plan` | Floor plan of the solved room with uncertainty ellipses | Figure for Results |
+| `scripts/check` + 499 tests | Per-milestone test, lint and stub check on synthetic signals | How agent-written code was verified |
+
 - Networking (course material: ARP, DHCP, the link layer below IP): we
   could not set a DHCP reservation, so the WLED moved (.252, then .4).
   We find it by MAC through ARP rather than by IP. ARP runs at the link
