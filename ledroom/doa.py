@@ -1,4 +1,4 @@
-"""Direction of arrival for a linear array with SRP-PHAT. Stubs for M4.
+"""Direction of arrival for a linear array with SRP-PHAT.
 
 Convention (shared with sim.py and locate.py): theta in degrees, -90..90, positive
 toward the +mic_x end of the array; 0 is broadside. A linear array cannot tell

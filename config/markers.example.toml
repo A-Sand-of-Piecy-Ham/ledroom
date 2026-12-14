@@ -9,7 +9,8 @@ size_m = 0.150   # side of the black square, not the paper
 #                 (a marker on the left wall x = 0 facing into the room: 0;
 #                 on the bottom wall y = 0: 90; on the right wall x = 5: 180).
 # kind = "floor": lying face up; yaw_deg is the direction of the marker's top edge.
-# center = [x, y, z] of the middle of the square, measured with a tape.
+# center = [x, y, z] of the middle of the square, taken from the
+# camera survey (`scripts/camera-live --mode survey --write` writes config/markers.survey.toml).
 
 [[marker]]
 id = 0

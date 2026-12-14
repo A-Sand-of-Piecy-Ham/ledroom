@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# RETIRED 2026-12-12: do not run. The Pi is now a git clone; update it with
+# `git pull --ff-only` and `sudo systemctl restart ledroom` (README, "Deploy").
+# Kept only because tests/test_m8_deploy.py (frozen) still checks this file.
 # Deploy the frame to the Pi: copy the tree, sync the venv, install the unit,
 # restart the service. Replaces by hand: rsync, pip install, sudo install, systemctl.
 #

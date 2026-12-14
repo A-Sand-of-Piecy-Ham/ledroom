@@ -196,7 +196,9 @@ of a marker with a ruler.
 
 Stick markers flat on walls (face into the room) or on the floor. Copy
 `config/markers.example.toml` to `config/markers.toml`; set `size_m` to the measured side and
-give each marker its `center = [x, y, z]` (tape measure, to the middle of the square) and
+give each marker its `center = [x, y, z]` (the middle of the square; take it from the cameras,
+not a tape: the survey above writes `config/markers.survey.toml`, and `scripts/camera-live
+--mode pose` places a camera from markers already known) and
 `kind`/`yaw_deg`: for a wall marker `yaw_deg` is the direction its face points (left wall 0,
 bottom wall 90, right wall 180, top wall 270); for a floor marker, the direction of its top
 edge. Use at least two markers visible at once, spread apart: one marker gives a looser pose.
@@ -250,8 +252,9 @@ The numbers below move between boots: on 2026-12-13 the Kinect had no RGB node a
 was `/dev/video8`. Use `/dev/v4l/by-id/usb-OmniVision_Technologies__Inc._USB_Camera-B4.09.24.1-video-index0`
 (`ledroom.calib.EYE_DEVICE`, the calibrate default) or check `v4l2-ctl --list-devices`.
 
-`/dev/video8` Xbox NUI Camera (Kinect RGB); `/dev/video9` "USB Camera-B4.09.24.1" (PS3 Eye,
-raw Bayer GRBG). Checked read-only on 2026-12-12: OpenCV (V4L2) opens `/dev/video9` and
+On 2026-12-12 (one boot's numbering, not a fixed assignment) `/dev/video8` was Xbox NUI Camera
+(Kinect RGB) and `/dev/video9` "USB Camera-B4.09.24.1" (PS3 Eye, raw Bayer GRBG). Checked
+read-only that day: OpenCV (V4L2) opens the Eye (by that number then, by its by-id path now) and
 returns a colour frame, shape (480, 640, 3); the driver negotiates YUYV and cv2 converts, so no
 demosaic is needed (camera-live demosaics only if a 2-D frame arrives). Other nodes are
 the CSI and codec devices; `/dev/video20-35` are the Pi 5's pispbe. Since the Kinect bridge

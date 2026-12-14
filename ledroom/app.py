@@ -46,6 +46,7 @@ _BOTH_SPECTRUM_SCALE = 0.3
 
 _FLASH_DURATION_S = 0.05  # a blink: about two frames at 40 fps
 _CLAP_HOLD_S = 0.12  # a clap (flat-spectrum onset) freezes the music bars this long
+_CLAP_LOOKBACK = 4  # steps (~100 ms at 40 fps) a clap's level jump is measured against
 _FLATNESS_WINDOW_S = 2.0  # State.flatness_peak looks back this far
 
 
@@ -216,6 +217,8 @@ class App:
         self._onsets = features.OnsetDetector(cfg.audio.rate, threshold=a.onset_threshold)
         self._peaks = peaks.PeakDetector(cfg.audio.rate, cfg.audio.block)
         self._flat_hist: deque[tuple[float, float]] = deque()  # (t, block flatness), last 2 s
+        # Block level (dBFS) of the previous _CLAP_LOOKBACK steps, for the clap's level jump.
+        self._recent_db: deque[float] = deque(maxlen=_CLAP_LOOKBACK)
         self._hold_until = -np.inf  # music bars frozen at _held_levels until this t (clap)
         self._held_levels = np.zeros(bands)
         self._prev_levels = np.zeros(bands)  # levels the bars showed on the previous step
@@ -280,10 +283,13 @@ class App:
         strength, fired = self._onsets.update(block, t)
         if not self._gate.onset_ok(block_db, floor_db):
             strength, fired = 0.0, False
-        # Only a clap-like onset (a broadband transient) flashes; it also holds the bars,
-        # so a clap is not drawn as a burst on every band. Beats and speech show in the
-        # bars alone (owner 2026-12-13: the flash fired on everything).
-        if fired and flat >= cfg.audio.clap_flatness:
+        # Only a clap-like onset flashes; it also holds the bars, so a clap is not drawn
+        # as a burst on every band. Beats and speech show in the bars alone (owner
+        # 2026-12-13: the flash fired on everything). A clap is a sudden jump in level
+        # that is not tonal: flatness alone cannot tell it, since room hiss is flatter.
+        jump_db = block_db - max(self._recent_db, default=block_db)
+        self._recent_db.append(block_db)
+        if fired and flat >= cfg.audio.clap_flatness and jump_db >= cfg.audio.clap_jump_db:
             self._last_onset_t = t
             self._flash_strength = strength
             self._hold_until = t + _CLAP_HOLD_S
@@ -292,10 +298,15 @@ class App:
             levels = self._held_levels
         self._prev_levels = np.asarray(levels, dtype=float)
         extra: dict = {"hal_t": hal_t}
-        if mode == "hue":
-            extra.update(self._hue_inputs(block, t))  # M12
-        if mode == "pong":
-            extra["pong_state"] = self._pong_tick(t, dt)  # M15
+        # Hue (M12) and pong (M15) are unbuilt: their ticks raise, and render then
+        # draws _unbuilt. Catching it keeps the service alive if one is selected.
+        try:
+            if mode == "hue":
+                extra.update(self._hue_inputs(block, t))  # M12
+            if mode == "pong":
+                extra["pong_state"] = self._pong_tick(t, dt)  # M15
+        except NotImplementedError:
+            pass
         if mode == "wave":
             if self._wave is None:
                 self._wave = wave.WaveField(cfg.leds.count)

@@ -50,7 +50,7 @@ more than a phrase goes in "Decisions" above.
   reservation; both outputs GPIO16/GPIO2 mirrored at 300 LEDs until the
   strip's pin is known; Pi config/room.toml path is a placeholder until
   the user gives the hung strip's geometry; then checkpoint C (test modes
-  + ledroom calibrate with PS3 Eye /dev/video9). Configure WLED from the
+  + ledroom calibrate with PS3 Eye; its /dev/videoN moves between boots, see `calib.EYE_DEVICE`). Configure WLED from the
   PC: Tailscale CGNAT rule drops LAN replies on the Pi.
 - Checkpoint B owner step: clap calibration (bearing sign, channel order, Kinect `mic_x`, `gain_db`).
 - Hand-checked at Checkpoint B, not tested: `ArrayStream`, `list_devices`, `record`, `run_doa_monitor`, `run_service`, the dashboard page.

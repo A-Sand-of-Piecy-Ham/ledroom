@@ -127,6 +127,8 @@ def load_markers(path: Path | str) -> tuple[float, dict[int, Marker]]:
 
 @dataclass(frozen=True)
 class Intrinsics:
+    """One camera's lens model: pinhole matrix K, distortion, and the fit's RMS error."""
+
     K: np.ndarray  # 3x3
     dist: np.ndarray  # distortion coefficients, 1-D
     rms: float  # RMS reprojection error of the calibration, px
@@ -234,6 +236,7 @@ def coverage_gaps(views, board, size: tuple[int, int]) -> list[str]:
 
 
 def save_intrinsics(path: Path | str, name: str, intr: Intrinsics) -> None:
+    """Write `intr` to a JSON file under the camera's `name`."""
     _write_json(
         path,
         {
@@ -248,6 +251,7 @@ def save_intrinsics(path: Path | str, name: str, intr: Intrinsics) -> None:
 
 
 def load_intrinsics(path: Path | str) -> Intrinsics:
+    """Read the file `save_intrinsics` wrote."""
     d = json.loads(Path(path).read_text())
     return Intrinsics(
         np.array(d["K"], dtype=float),
@@ -262,6 +266,8 @@ def load_intrinsics(path: Path | str) -> Intrinsics:
 
 @dataclass(frozen=True)
 class Pose:
+    """A camera's place in the room frame: position, yaw, pitch (and the OpenCV rvec/tvec)."""
+
     position: tuple[float, float, float]  # camera centre, room frame, metres
     yaw_deg: float  # optical axis direction in the floor plane, CCW from +x
     pitch_deg: float  # optical axis elevation, positive up
@@ -473,6 +479,7 @@ def solve_pose(
 
 
 def save_pose(path: Path | str, name: str, pose: Pose) -> None:
+    """Write `pose` to JSON, with the mic-array position and facing derived from it."""
     mic_pos, facing = pose.mic_array()
     doc = {
         "name": name,
@@ -489,6 +496,7 @@ def save_pose(path: Path | str, name: str, pose: Pose) -> None:
 
 
 def load_pose(path: Path | str) -> Pose:
+    """Read the file `save_pose` wrote."""
     d = json.loads(Path(path).read_text())
     return Pose(
         tuple(d["position"]),
@@ -649,6 +657,7 @@ def _cmd_intrinsics(args) -> int:
 
 
 def kept_points(views) -> list[dict[int, np.ndarray]]:
+    """Per view, a {marker id: its 4 corner pixels} map from detector (corners, ids) output."""
     return [
         {int(i): c.reshape(2) for i, c in zip(ids.ravel(), corners, strict=True)}
         for corners, ids in views
@@ -701,6 +710,7 @@ def _cmd_pose(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Entry point of `python3 -m ledroom.camcal`; returns the process exit code."""
     ap = argparse.ArgumentParser(
         prog="python3 -m ledroom.camcal", description=__doc__.split("\n")[0]
     )

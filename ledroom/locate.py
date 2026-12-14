@@ -1,4 +1,4 @@
-"""From per-array bearings to a room position, and smoothing over time. Stubs for M5."""
+"""From per-array bearings to a room position, and smoothing over time."""
 
 from __future__ import annotations
 

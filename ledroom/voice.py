@@ -1,4 +1,4 @@
-"""Voice trigger for the HAL gag: a phrase spotter and the event log. Stubs for M14.
+"""Voice trigger for the HAL gag: a phrase spotter and the event log.
 
 Speech recognition is not feasible in numpy, so this is the one place a
 non-numpy dependency is allowed: `vosk`, in the `voice` extra, imported inside
