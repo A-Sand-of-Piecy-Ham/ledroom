@@ -113,3 +113,17 @@ def estimate_bearing(
     pmax = float(p[k])
     sharp = min(max(pmax / (m * (m - 1) / 2 * bins), 0.0), 1.0)
     return Bearing(theta_deg=float(grid[k]), sharpness=sharp, power=pmax)
+
+
+def unsquash(theta_deg: float, scale: float) -> float:
+    """Undo a measured bearing compression: arcsin(sin(theta) / scale), in degrees.
+
+    A small array (the PS3 Eye spans 6 cm) reports angles pulled toward broadside;
+    scripts/doa-trial measured sin(reported) ~= scale * sin(true), scale 0.34 for the
+    Eye (2026-12-13). The ratio is clipped to [-1, 1], so readings past arcsin(scale)
+    come out as +-90. scale 1.0 returns theta unchanged.
+    """
+    if scale == 1.0:
+        return theta_deg
+    r = np.clip(np.sin(np.radians(theta_deg)) / scale, -1.0, 1.0)
+    return float(np.degrees(np.arcsin(r)))
