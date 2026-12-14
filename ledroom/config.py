@@ -108,12 +108,15 @@ class AudioConfig:
     # Music-bar brightness = level ** music_gamma before drawing (LED output is linear
     # in duty cycle, so a linear level looks washed out). Status reports linear levels.
     music_gamma: float = 2.0
-    # An onset whose block is at least this flat is a clap: the white flash fires and the
-    # music bars hold ~120 ms. Other onsets (beats, speech) do nothing. 0.45, not 0.35: on
-    # 2026-12-13 an idle room read flatness_peak 0.32-0.37 on the Pi, so 0.35 passed room
-    # noise; white noise reads 0.51-0.63 per block (log.jsonl). unverified: a real clap's
-    # value; read flatness_peak on the status page after one and set this under it.
-    clap_flatness: float = 0.45
+    # A clap is an onset at least this flat AND at least clap_jump_db louder (block RMS)
+    # than the loudest of the previous ~100 ms: the white flash fires and the music bars
+    # hold ~120 ms. Other onsets (beats, speech) do nothing. Measured on the Pi
+    # 2026-12-13, Kinect channel 0, quiet room: five real claps read flatness 0.20-0.45
+    # on their onset frame and rose 26-53 dB; the idle room reads 0.29-0.36, flatter
+    # than a clap, so the earlier flatness-only gate at 0.45 missed every clap. Speech
+    # onsets read 0.01-0.10 and rose a few dB. unverified: claps over loud music.
+    clap_flatness: float = 0.08
+    clap_jump_db: float = 15.0
     # OnsetDetector threshold: flux must exceed this times its recent median. Was 2.0.
     onset_threshold: float = 3.0
     # > 0: the music bars use this many mel-spaced bands between the first and last of

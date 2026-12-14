@@ -20,8 +20,8 @@ Logs: `journalctl -u ledroom -f`. Quick health check: `curl localhost:8437/api/s
 - **Phone dashboard:** `http://smallpi:8437/` — mode buttons and live status.
 - **Wall panel:** the 3.5" touchscreen shows `http://localhost:8437/touch` in a
   Chromium kiosk (`scripts/touch-kiosk`, started from labwc autostart).
-- **Clap:** a broadband transient (spectral flatness ≥ `audio.clap_flatness`)
-  flashes the strip in music and VU modes and briefly freezes the music bars.
+- **Clap:** an onset that is not tonal (spectral flatness ≥ `audio.clap_flatness`)
+  and at least `audio.clap_jump_db` (15 dB) louder than the previous 100 ms flashes the strip in music and VU modes and briefly freezes the music bars.
   In locate mode any loud sound the arrays agree on moves the spotlight.
 - **Voice:** say "claude disable lights" (Vosk, offline). It runs the HAL
   sequence, then returns to the mode that was on. Ignored for 10 s after it fires.
